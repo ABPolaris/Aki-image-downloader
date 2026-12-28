@@ -25,13 +25,25 @@ bin/aki-image-downloader
 scripts/install.sh              # 卸载：scripts/install.sh --uninstall
 ```
 
+### 单文件可执行程序
+
+```
+python3 scripts/build.py        # 生成 dist/aki-image-downloader
+dist/aki-image-downloader       # 直接运行
+```
+
+产物是一个约 145 KB 的可执行文件，只包含本项目的 Python 代码。Python 3、PyGObject、GTK4、
+libadwaita 等依赖仍然用系统的，目标机器上要装好。默认用 `python3` 启动；想让文件绑定某个
+解释器，用 `python3 scripts/build.py --python /usr/bin/python3`。
+
 ## 目录结构
 
 ```
 bin/aki-image-downloader    启动脚本
 data/                       .desktop 与图标
 scripts/install.sh          用户级安装
-docs/                       需求说明与布局草图
+scripts/build.py            打包成单文件可执行程序
+docs/                       需求说明、布局草图与验收对照表
 src/aki_image_downloader/
 ├── app.py                  应用入口与装配：AppContext、单实例、main()
 ├── core/                   纯逻辑，不依赖 GTK
