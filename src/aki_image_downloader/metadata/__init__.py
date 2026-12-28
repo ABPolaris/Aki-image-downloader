@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Protocol
 
@@ -28,6 +29,8 @@ _EXIFTOOL_BATCH_FILES = 500
 _EXIFTOOL_BATCH_BYTES = 256 * 1024
 # 等待子进程时检查取消的间隔（秒）
 _EXIFTOOL_POLL_SECONDS = 0.02
+# 同时运行的 exiftool 批次数上限
+_MAX_PARALLEL_BATCHES = 4
 
 
 class TimeReader(Protocol):
@@ -229,6 +232,9 @@ def _run_exiftool_once(
     cancel: CancelToken | None = None,
 ) -> list[dict] | None:
     """调用一次 exiftool -json 读一批文件；失败返回 None，取消时杀子进程并抛 Cancelled。"""
+    if cancel is not None:
+        # 已经取消时连子进程都不要启动
+        cancel.check()
     command = ["exiftool", "-json", *tags, *(os.fspath(path) for path in paths)]
     try:
         with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
@@ -283,27 +289,84 @@ def exiftool_records(
 ) -> dict[int, dict]:
     """批量读取 exiftool 记录，返回 {传入下标: 记录}。
 
-    分批调用 exiftool；每批结束后回调 on_batch(已处理文件数, 总文件数)。
+    每批是一个独立的 exiftool 进程，最多 4 批并发；每批结束后按累计已处理文件数回调
+    on_batch(已处理文件数, 总文件数)，全部批次结束后最后一次回调 (total, total)。
+    取消时正在跑的批各自杀掉子进程，还没开始的批不再启动，最终抛 Cancelled。
     """
     absolute = [Path(_record_key(path)) for path in paths]
     results: dict[int, dict] = {}
     total = len(absolute)
-    for start, end in _iter_batches(absolute):
+    batches = _iter_batches(absolute)
+
+    def notify(processed: int) -> None:
+        if on_batch is None:
+            return
+        try:
+            on_batch(processed, total)
+        except Exception:
+            logger.exception("exiftool 进度回调出错")
+
+    if not batches:
+        notify(total)
+        return results
+
+    def run_batch(start: int, end: int) -> dict[int, dict] | None:
+        # 还没开始就取消的批不再启动 exiftool
         if cancel is not None:
             cancel.check()
         batch = absolute[start:end]
         records = _run_exiftool_once(batch, tags, cancel=cancel)
-        if records:
-            mapped = _map_records(records, batch)
-            for local_index, record in mapped.items():
-                results[start + local_index] = record
-        if on_batch is not None:
-            try:
-                on_batch(end, total)
-            except Exception:
-                logger.exception("exiftool 进度回调出错")
-        if cancel is not None:
-            cancel.check()
+        if not records:
+            return None
+        mapped = _map_records(records, batch)
+        return {start + local_index: record for local_index, record in mapped.items()}
+
+    completed = 0
+    cancelled = False
+    next_batch = 0
+    running: dict[object, int] = {}
+    with ThreadPoolExecutor(
+        max_workers=_MAX_PARALLEL_BATCHES,
+        thread_name_prefix="aki-exiftool-batch",
+    ) as executor:
+        while next_batch < len(batches) or running:
+            # 取消后不再提交新批；已提交未开始的批在 run_batch 开头就会发现取消。
+            while (
+                not cancelled
+                and (cancel is None or not cancel.cancelled)
+                and next_batch < len(batches)
+                and len(running) < _MAX_PARALLEL_BATCHES
+            ):
+                start, end = batches[next_batch]
+                next_batch += 1
+                future = executor.submit(run_batch, start, end)
+                running[future] = end - start
+            if cancel is not None and cancel.cancelled:
+                cancelled = True
+            if not running:
+                break
+            done, _ = wait(tuple(running), return_when=FIRST_COMPLETED)
+            for future in done:
+                batch_size = running.pop(future)
+                try:
+                    outcome = future.result()
+                except Cancelled:
+                    cancelled = True
+                    continue
+                except Exception:
+                    logger.debug("exiftool 批处理失败，只影响这一批", exc_info=True)
+                    outcome = None
+                if outcome:
+                    results.update(outcome)
+                completed += batch_size
+                notify(completed)
+    if cancel is not None and cancel.cancelled:
+        cancelled = True
+    if cancelled:
+        raise Cancelled()
+    if completed != total:
+        # 所有批（包括返回 None 的失败批）都应计入进度；不会走到这里，留作兜底。
+        notify(total)
     return results
 
 

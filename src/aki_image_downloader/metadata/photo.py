@@ -139,7 +139,8 @@ def read_photo_time(path: Path) -> RawTime | None:
 
 def _worker_count() -> int:
     cpus = os.cpu_count() or 1
-    return max(2, min(8, cpus))
+    # 读卡器上主要是 I/O 等待，线程数比 CPU 核数放宽，但最多 32 个。
+    return max(2, min(cpus, 32))
 
 
 def read_photo_times(paths: Sequence[Path]) -> Mapping[Path, RawTime]:

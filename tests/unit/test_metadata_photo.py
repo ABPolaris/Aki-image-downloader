@@ -32,6 +32,24 @@ def _write_tags(path: Path, *tags: str) -> None:
     assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
 
 
+@pytest.mark.parametrize(
+    ("cpus", "expected"),
+    [
+        (1, 2),
+        (None, 2),
+        (4, 4),
+        (32, 32),
+        (64, 32),
+    ],
+)
+def test_worker_count_uses_up_to_32_threads(
+    monkeypatch: pytest.MonkeyPatch, cpus: int | None, expected: int
+) -> None:
+    monkeypatch.setattr(photo.os, "cpu_count", lambda: cpus)
+
+    assert photo._worker_count() == expected
+
+
 def test_reads_datetime_original_first(tmp_path: Path) -> None:
     path = _make_jpeg(tmp_path / "a.jpg")
     _write_tags(

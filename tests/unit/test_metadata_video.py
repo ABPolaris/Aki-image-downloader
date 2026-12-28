@@ -379,6 +379,91 @@ def test_batch_progress_and_problem_files(
     assert progress == [(2, 6), (4, 6), (6, 6)]
 
 
+def test_batches_run_concurrently_with_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = [tmp_path / f"clip_{index}.mp4" for index in range(12)]
+    state = {"active": 0, "max": 0}
+    lock = threading.Lock()
+
+    def fake_run(batch, tags, *, cancel=None):
+        with lock:
+            state["active"] += 1
+            state["max"] = max(state["max"], state["active"])
+        try:
+            time.sleep(0.15)
+            return [{"SourceFile": str(path)} for path in batch]
+        finally:
+            with lock:
+                state["active"] -= 1
+
+    monkeypatch.setattr(metadata, "_EXIFTOOL_BATCH_FILES", 1)
+    monkeypatch.setattr(metadata, "_run_exiftool_once", fake_run)
+
+    result = metadata.exiftool_records(paths, ["-DateTimeOriginal"])
+
+    # 12 批同时只允许最多 4 批在跑；实际也应当能跑满 4 批
+    assert state["max"] == 4
+    assert set(result) == set(range(12))
+    for index, path in enumerate(paths):
+        assert result[index]["SourceFile"] == str(path)
+
+
+def test_progress_is_monotonic_and_ends_with_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = [tmp_path / f"clip_{index}.mp4" for index in range(5)]
+    delays = {"clip_0.mp4": 0.2, "clip_2.mp4": 0.08, "clip_4.mp4": 0.02}
+
+    def fake_run(batch, tags, *, cancel=None):
+        time.sleep(delays.get(batch[0].name, 0.0))
+        return [{"SourceFile": str(path)} for path in batch]
+
+    monkeypatch.setattr(metadata, "_EXIFTOOL_BATCH_FILES", 2)
+    monkeypatch.setattr(metadata, "_run_exiftool_once", fake_run)
+    progress: list[tuple[int, int]] = []
+
+    result = metadata.exiftool_records(
+        paths,
+        ["-DateTimeOriginal"],
+        on_batch=lambda done, total: progress.append((done, total)),
+    )
+
+    assert set(result) == set(range(5))
+    assert len(progress) == 3
+    assert all(total == 5 for _done, total in progress)
+    dones = [done for done, _total in progress]
+    assert dones == sorted(dones)
+    assert len(set(dones)) == len(dones)
+    assert progress[-1] == (5, 5)
+    assert progress.count((5, 5)) == 1
+
+
+def test_failed_batch_only_affects_that_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = [tmp_path / f"clip_{index}.mp4" for index in range(5)]
+
+    def fake_run(batch, tags, *, cancel=None):
+        if batch[0].name == "clip_2.mp4":
+            return None  # 这一批失败
+        return [{"SourceFile": str(path)} for path in batch]
+
+    monkeypatch.setattr(metadata, "_EXIFTOOL_BATCH_FILES", 2)
+    monkeypatch.setattr(metadata, "_run_exiftool_once", fake_run)
+    progress: list[tuple[int, int]] = []
+
+    result = metadata.exiftool_records(
+        paths,
+        ["-DateTimeOriginal"],
+        on_batch=lambda done, total: progress.append((done, total)),
+    )
+
+    # 第 2 批（下标 2、3）失败，其余批次的结果正常合并
+    assert set(result) == {0, 1, 4}
+    assert progress[-1] == (5, 5)
+
+
 def test_read_video_times_empty(tmp_path: Path) -> None:
     progress: list[tuple[int, int]] = []
     assert video.read_video_times([], on_progress=lambda d, t: progress.append((d, t))) == {}
@@ -408,7 +493,7 @@ def test_cancel_kills_exiftool_subprocess(
     script.write_text(
         "#!/bin/sh\n"
         'printf started > "$AKI_FAKE_EXIFTOOL_MARKER"\n'
-        "sleep 60\n",
+        "exec sleep 60\n",
         encoding="utf-8",
     )
     script.chmod(0o755)
@@ -444,6 +529,93 @@ def test_cancel_kills_exiftool_subprocess(
     assert time.monotonic() - started < 3
     assert len(outcome) == 1
     assert isinstance(outcome[0], Cancelled)
+
+
+def test_cancel_stops_concurrent_batches_without_orphans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+    script = fake_bin / "exiftool"
+    script.write_text(
+        "#!/bin/sh\n"
+        'printf "%s" "$$" > "$AKI_FAKE_EXIFTOOL_PID_DIR/$$.pid"\n'
+        "exec sleep 60\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv(
+        "PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+    )
+    monkeypatch.setenv("AKI_FAKE_EXIFTOOL_PID_DIR", str(pid_dir))
+    monkeypatch.setattr(metadata, "_EXIFTOOL_BATCH_FILES", 1)
+    paths = [tmp_path / f"clip_{index}.mp4" for index in range(6)]
+
+    def read_pids() -> list[int]:
+        pids: list[int] = []
+        for pid_file in pid_dir.glob("*.pid"):
+            try:
+                text = pid_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            if text.isdigit():
+                pids.append(int(text))
+        return pids
+
+    def alive_pids() -> list[int]:
+        alive: list[int] = []
+        for pid in read_pids():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                alive.append(pid)
+                continue
+            alive.append(pid)
+        return alive
+
+    token = CancelToken()
+    outcome: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            metadata.exiftool_records(
+                paths,
+                ["-DateTimeOriginal"],
+                cancel=token,
+            )
+        except BaseException as exc:  # noqa: BLE001 - 测试记录异常
+            outcome.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        while len(read_pids()) < 4 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        # 6 批中同时最多启动 4 批
+        assert len(read_pids()) == 4
+    finally:
+        started = time.monotonic()
+        token.cancel()
+        thread.join(5)
+
+    assert not thread.is_alive(), "取消后批次线程没有结束"
+    assert time.monotonic() - started < 3
+    assert len(outcome) == 1
+    assert isinstance(outcome[0], Cancelled)
+
+    time.sleep(0.1)
+    # 还没开始的第 5、6 批没有启动
+    assert len(read_pids()) == 4
+    # 4 个慢脚本进程都被杀掉并由父进程回收，不留孤儿/僵尸
+    deadline = time.monotonic() + 2
+    while alive_pids() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert alive_pids() == []
 
 
 def test_cancel_before_start_raises(tmp_path: Path) -> None:
