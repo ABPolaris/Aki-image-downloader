@@ -8,6 +8,7 @@ import re
 import stat
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,6 +27,7 @@ from aki_image_downloader.core.models import (
     ImportRequest,
     ImportSummary,
     MediaFile,
+    PlanAction,
     RawTime,
     SourceDevice,
     SubfolderMode,
@@ -855,6 +857,113 @@ def test_source_unplug_aborts_batch_and_keeps_completed_files(
     assert not source_root.exists()
 
 
+def test_source_lost_when_mountpoint_is_no_longer_mounted(
+    source_root: Path,
+    target_root: Path,
+    volume,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target_root.mkdir()
+    first = _add_media(source_root, "A.JPG", b"first", raw_time=EXIF_A)
+    second = _add_media(source_root, "B.JPG", b"second", raw_time=EXIF_A)
+    state = {"mounted": True}
+
+    def fake_ismount(path: Path) -> bool:
+        return state["mounted"]
+
+    monkeypatch.setattr(importer.os.path, "ismount", fake_ismount)
+    calls = {"n": 0}
+    real_copy = fsops.copy_fd
+
+    def unmount_during_second(src_fd, dst_fd, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            # 开始时是挂载点，现在挂载点目录仍在但不再是挂载点
+            state["mounted"] = False
+            raise OSError(errno.EIO, "input/output error")
+        return real_copy(src_fd, dst_fd, **kwargs)
+
+    monkeypatch.setattr(fsops, "copy_fd", unmount_during_second)
+
+    summary = ImportJob(
+        _request(source_root, target_root, [first, second], volume=volume),
+        reader=FakeReader(EXIF_A),
+    ).run()
+
+    assert summary.aborted
+    assert not summary.cancelled
+    assert not summary.pending_cleanup
+    assert "源设备" in summary.aborted_reason
+    assert summary.counts.copied == 1
+    assert summary.counts.failed == 0
+    assert summary.counts.unfinished == 1
+    assert (target_root / "A.JPG").read_bytes() == b"first"
+    assert not (target_root / "B.JPG").exists()
+    assert _temp_files(target_root) == []
+    assert inflight.read_records() == []
+
+
+def _directory_on_other_filesystem(reference: Path) -> Path:
+    reference_dev = reference.stat().st_dev
+    for candidate in (
+        Path("/proc"),
+        Path("/sys"),
+        Path("/dev/shm"),
+        Path("/run"),
+        Path("/"),
+    ):
+        try:
+            if candidate.is_dir() and candidate.stat().st_dev != reference_dev:
+                return candidate
+        except OSError:
+            continue
+    pytest.skip("找不到位于另一个文件系统的目录")
+
+
+def test_source_lost_when_mountpoint_st_dev_changes(
+    source_root: Path,
+    target_root: Path,
+    volume,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target_root.mkdir()
+    first = _add_media(source_root, "A.JPG", b"first", raw_time=EXIF_A)
+    second = _add_media(source_root, "B.JPG", b"second", raw_time=EXIF_A)
+    backup = source_root.with_name("source-backup")
+    other_dir = _directory_on_other_filesystem(source_root)
+    calls = {"n": 0}
+    real_copy = fsops.copy_fd
+
+    def swap_source_during_second(src_fd, dst_fd, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            # 先成功复制一个文件；随后源目录被换成另一个文件系统上的目录
+            source_root.rename(backup)
+            source_root.symlink_to(other_dir, target_is_directory=True)
+        return real_copy(src_fd, dst_fd, **kwargs)
+
+    monkeypatch.setattr(fsops, "copy_fd", swap_source_during_second)
+
+    summary = ImportJob(
+        _request(source_root, target_root, [first, second], volume=volume),
+        reader=FakeReader(EXIF_A),
+    ).run()
+
+    assert summary.aborted
+    assert not summary.cancelled
+    assert not summary.pending_cleanup
+    assert "源设备" in summary.aborted_reason
+    assert summary.counts.copied == 1
+    assert summary.counts.failed == 0
+    assert summary.counts.unfinished == 1
+    assert (target_root / "A.JPG").read_bytes() == b"first"
+    assert not (target_root / "B.JPG").exists()
+    assert _temp_files(target_root) == []
+    assert inflight.read_records() == []
+    assert source_root.is_symlink()
+    assert backup.is_dir()
+
+
 def test_enospc_aborts_batch_and_deletes_temp(
     source_root: Path,
     target_root: Path,
@@ -1128,3 +1237,48 @@ def test_retry_files_includes_main_when_its_sidecar_fails(
     assert summary.retry_files == (main,)
     assert not (target_root / "IMG_1234.XMP").exists()
     assert summary.report_path is not None
+
+
+def test_conflict_reason_analysis_is_linear_in_plan_size(
+    source_root: Path, target_root: Path, volume
+) -> None:
+    counter = {"n": 0}
+
+    class CountingName(str):
+        def lower(self):
+            counter["n"] += 1
+            return super().lower()
+
+    class FakeRoot:
+        def list_dir(self, rel_dir: str):
+            return {}
+
+    def make_entry(index: int):
+        file = SimpleNamespace(
+            name=CountingName(f"IMG_{index:05d}.JPG"),
+            size=1,
+        )
+        item = SimpleNamespace(
+            is_sidecar=False,
+            file=file,
+            dest_rel_dir="",
+        )
+        return SimpleNamespace(
+            item=item,
+            action=PlanAction.COPY,
+            renamed=True,
+        )
+
+    count = 2000
+    plan = tuple(make_entry(index) for index in range(count))
+    job = ImportJob(
+        _request(source_root, target_root, [], volume=volume),
+        reader=FakeReader(EXIF_A),
+    )
+    reasons = job._analyze_plan(plan, FakeRoot())  # type: ignore[arg-type]
+
+    assert len(reasons) == count
+    assert job._plan_conflict_count == count
+    # 线性：每个文件名的 lower() 只在统计和查询时调用，总数约为 2n；
+    # 如果又退回逐项遍历 plan 的 O(n²)，这里会远大于 n。
+    assert counter["n"] < 10 * count

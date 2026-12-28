@@ -242,6 +242,9 @@ class ImportJob:
         self._aborted = False
         self._cancelled = False
         self._abort_reason = ""
+        # 源设备拔出判定：导入开始时挂载点是否真的是挂载点，以及打开过的源文件的 st_dev
+        self._source_was_mount = False
+        self._source_dev: int | None = None
 
     @property
     def snapshot(self) -> InputSnapshot | None:
@@ -452,7 +455,11 @@ class ImportJob:
         """统计冲突检测阶段的计数，并给冲突改名的项附上原因（在开始复制前读目标）。"""
         exists_count = 0
         conflict_count = 0
+        # 先统计每个 (目标子目录, 小写文件名) 的本批出现次数，避免改名项反复遍历整个 plan
+        name_counts: dict[tuple[str, str], int] = {}
         for entry in plan:
+            key = (entry.item.dest_rel_dir, entry.item.file.name.lower())
+            name_counts[key] = name_counts.get(key, 0) + 1
             if entry.item.is_sidecar:
                 continue
             if entry.action in (
@@ -498,12 +505,7 @@ class ImportJob:
                         reasons[index] = "拍摄时间不同"
                     continue
             # 目标里没有同名条目：冲突来自本批内另一个源文件（忽略大小写同名）
-            same_batch = any(
-                other is not entry
-                and other.item.dest_rel_dir == rel_dir
-                and other.item.file.name.lower() == natural.lower()
-                for other in plan
-            )
+            same_batch = name_counts.get((rel_dir, natural.lower()), 0) > 1
             if same_batch:
                 reasons[index] = "本批内文件名重复（仅大小写不同）"
             else:
@@ -558,9 +560,23 @@ class ImportJob:
     # ---------------------------------------------------------------- 目标/源状态
 
     def _source_lost(self) -> bool:
+        mount_point = self._request.source.mount_point
         try:
-            os.stat(self._request.source.mount_point)
+            mount_stat = os.stat(mount_point)
         except OSError:
+            return True
+        # 开始时是挂载点，现在不是：挂载被卸载，挂载点目录变成了父文件系统上的普通目录
+        if self._source_was_mount:
+            try:
+                if not os.path.ismount(mount_point):
+                    return True
+            except OSError:
+                return True
+        # 打开过的源文件与现在挂载点的文件系统不同：挂载被换成了另一块盘
+        if (
+            self._source_dev is not None
+            and mount_stat.st_dev != self._source_dev
+        ):
             return True
         return False
 
@@ -673,6 +689,9 @@ class ImportJob:
                 if self._source_lost():
                     raise _BatchAbort("源设备已拔出", pending_cleanup=False)
                 return f"无法读取源文件信息：{exc}"
+            if self._source_dev is None:
+                # 记下成功打开过的源文件的 st_dev，之后与挂载点比较
+                self._source_dev = pre_stat.st_dev
             if pre_stat.st_size != file.size:
                 return "源文件大小与扫描时不一致"
 
@@ -1329,6 +1348,12 @@ class ImportJob:
         """执行整条流水线。无论完成、取消还是出错，都发一个 ImportFinished 事件并返回汇总。"""
         self._reset_run_state()
         self._started_at = datetime.now()
+        try:
+            self._source_was_mount = bool(
+                os.path.ismount(self._request.source.mount_point)
+            )
+        except OSError:
+            self._source_was_mount = False
         summary: ImportSummary | None = None
         try:
             self._batch_id = make_batch_id(self._request.target_root)
