@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aki-image-downloader"
+version = "0.1.0"
+description = "把读卡器、U 盘、移动硬盘里的照片和视频按拍摄日期导入本地目录"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "AkiPolaris" }]
+dependencies = [
+    "PyGObject>=3.50",
+    "pymediainfo>=7",
+    "xxhash",
+    "Pillow",
+]
+
+[project.urls]
+Homepage = "https://github.com/ABPolaris/Aki-image-downloader"
+Repository = "https://github.com/ABPolaris/Aki-image-downloader"
+
+[project.scripts]
+aki-image-downloader = "aki_image_downloader.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+markers = ["gui: 需要图形显示（GTK）的测试，没有显示时自动跳过"]
+addopts = "-q"
+
