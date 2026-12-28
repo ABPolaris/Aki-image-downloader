@@ -1,6 +1,7 @@
 """缩略图服务：后台生成、并发控制、缓存、把结果送回主线程（4.8）。
 
-并发：照片缩略图的并发数受设置限制；RAW 兜底解码和视频抽帧固定并发为 1，不受该设置影响。
+并发：照片缩略图的并发数受设置限制；RAW 内嵌预览走照片队列，RAW 兜底解码和视频抽帧
+固定并发为 1（单独一个 heavy 线程）。整图解码另有 MAX_FULL_DECODES 个的全局闸门。
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from pathlib import Path
 from gi.repository import GLib
 
 from .. import __version__
+from ..core import formats
 from ..core.models import MediaKind
 from . import generator
 from .cache import ThumbnailCache, make_key
@@ -22,6 +24,10 @@ from .generator import DEFAULT_EDGE
 
 _MEMORY_MAX_ENTRIES = 256
 _MEMORY_MAX_BYTES = 32 * 1024 * 1024
+
+# 同时进行的整图解码上限；照片工作线程数可以远大于它。
+MAX_FULL_DECODES = 2
+FULL_DECODE_GATE = threading.Semaphore(MAX_FULL_DECODES)
 
 
 def _resolve_photo_workers(n: int | None) -> int:
@@ -95,6 +101,7 @@ class ThumbnailService:
         """
         try:
             path = Path(path)
+            resolved_kind = kind if kind is not None else formats.classify(path.name)
             key = make_key(
                 device_key=device_key,
                 path=str(path),
@@ -103,7 +110,6 @@ class ThumbnailService:
                 edge=edge,
                 version=self._version,
             )
-            heavy = generator.classify(path, kind) == "heavy"
             callbacks = [callback] if callable(callback) else []
 
             with self._cond:
@@ -127,13 +133,14 @@ class ThumbnailService:
                 job = _Job(
                     key=key,
                     path=path,
-                    kind=kind,
+                    kind=resolved_kind,
                     edge=edge,
                     persistent=bool(persistent),
                     callbacks=callbacks,
                 )
                 self._inflight[job_key] = job
-                if heavy:
+                # 视频直接进 heavy；RAW 先进照片队列取内嵌预览，失败再转 heavy。
+                if resolved_kind is MediaKind.VIDEO:
                     self._enqueue_heavy_locked(job)
                 else:
                     self._enqueue_photo_locked(job)
@@ -206,6 +213,10 @@ class ThumbnailService:
 
     def _enqueue_heavy_locked(self, job: _Job) -> None:
         self._heavy_queue.append(job)
+        self._ensure_heavy_worker_locked()
+        self._cond.notify_all()
+
+    def _ensure_heavy_worker_locked(self) -> None:
         if self._heavy_thread is None or not self._heavy_thread.is_alive():
             thread = threading.Thread(
                 target=self._heavy_worker_loop,
@@ -214,7 +225,6 @@ class ThumbnailService:
             )
             self._heavy_thread = thread
             thread.start()
-        self._cond.notify_all()
 
     def _ensure_photo_workers_locked(self) -> None:
         """确保有足够的照片工作线程；调用时必须持有 self._cond。"""
@@ -249,7 +259,7 @@ class ThumbnailService:
                         break
                     self._cond.wait()
             try:
-                self._process_job(job)
+                self._run_photo_job(job)
             finally:
                 with self._cond:
                     self._photo_active -= 1
@@ -264,55 +274,137 @@ class ThumbnailService:
                 if self._stopped:
                     return
                 job = self._heavy_queue.popleft()
-            self._process_job(job)
+            self._run_heavy_job(job)
 
-    def _process_job(self, job: _Job) -> None:
-        data: bytes | None = None
-        callbacks: list[Callable[[bytes | None], None]] = []
-        try:
-            with self._cond:
-                data = self._memory_get_locked(job.key)
+    def _start_job(self, job: _Job) -> bytes | None:
+        """取缓存（内存，必要时磁盘）；未命中返回 None。"""
+        with self._cond:
+            data = self._memory_get_locked(job.key)
+        if data is None and job.persistent:
+            try:
+                data = self._cache.get(job.key)
+            except Exception:
+                data = None
+            if data is not None:
+                with self._cond:
+                    self._memory_put_locked(job.key, data)
+                    self._failed.discard(job.key)
+        return data
 
-            if data is None and job.persistent:
-                try:
-                    data = self._cache.get(job.key)
-                except Exception:
-                    data = None
-                if data is not None:
+    def _is_failed(self, key: str) -> bool:
+        with self._cond:
+            return key in self._failed
+
+    def _finish_job(
+        self, job: _Job, data: bytes | None, *, cache_hit: bool = False
+    ) -> None:
+        """记录成功/失败、清掉在途标记、回调一次（回调可在 shutdown 之后到达）。"""
+        if not cache_hit:
+            try:
+                if data is None:
+                    with self._cond:
+                        self._failed.add(job.key)
+                else:
                     with self._cond:
                         self._memory_put_locked(job.key, data)
                         self._failed.discard(job.key)
+                    if job.persistent:
+                        try:
+                            self._cache.put(job.key, data)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        with self._cond:
+            callbacks = list(job.callbacks)
+            job.callbacks.clear()
+            job_key = (job.key, job.persistent)
+            if self._inflight.get(job_key) is job:
+                del self._inflight[job_key]
+        self._deliver(callbacks, data)
 
+    def _requeue_heavy(self, job: _Job) -> bool:
+        """RAW 预览失败后，把同一任务转进 heavy 队列；不回调、不清在途标记。"""
+        with self._cond:
+            if self._stopped:
+                return False
+            self._heavy_queue.append(job)
+            self._ensure_heavy_worker_locked()
+            self._cond.notify_all()
+        return True
+
+    def _run_photo_job(self, job: _Job) -> None:
+        data = self._start_job(job)
+        if data is not None:
+            self._finish_job(job, data, cache_hit=True)
+            return
+        if self._is_failed(job.key):
+            self._finish_job(job, None)
+            return
+
+        if job.kind is MediaKind.RAW:
+            # RAW：先在照片并发里取内嵌预览，没有才交给 heavy 做半尺寸解码。
+            try:
+                data = generator.extract_preview(
+                    job.path,
+                    job.edge,
+                    full_decode_gate=FULL_DECODE_GATE,
+                )
+            except Exception:
+                data = None
             if data is None:
-                with self._cond:
-                    failed = job.key in self._failed
-                if not failed:
-                    try:
-                        data = generator.generate(job.path, job.kind, job.edge)
-                    except Exception:
-                        data = None
-                    if data is None:
-                        with self._cond:
-                            self._failed.add(job.key)
-                    else:
-                        with self._cond:
-                            self._memory_put_locked(job.key, data)
-                            self._failed.discard(job.key)
-                        if job.persistent:
-                            try:
-                                self._cache.put(job.key, data)
-                            except Exception:
-                                pass
+                if not self._requeue_heavy(job):
+                    self._finish_job(job, None)
+                return
+            self._finish_job(job, data)
+            return
+
+        try:
+            data = generator.generate(
+                job.path,
+                job.kind,
+                job.edge,
+                full_decode_gate=FULL_DECODE_GATE,
+            )
         except Exception:
             data = None
-        finally:
-            with self._cond:
-                callbacks = list(job.callbacks)
-                job.callbacks.clear()
-                job_key = (job.key, job.persistent)
-                if self._inflight.get(job_key) is job:
-                    del self._inflight[job_key]
-        self._deliver(callbacks, data)
+        self._finish_job(job, data)
+
+    def _run_heavy_job(self, job: _Job) -> None:
+        if job.kind is MediaKind.RAW:
+            # 预览已在照片队列试过；这里只跑 RAW 半尺寸解码，不再套整图解码闸门。
+            if self._is_failed(job.key):
+                self._finish_job(job, None)
+                return
+            try:
+                data = generator.decode_heavy(
+                    job.path,
+                    job.kind,
+                    job.edge,
+                    full_decode_gate=FULL_DECODE_GATE,
+                )
+            except Exception:
+                data = None
+            self._finish_job(job, data)
+            return
+
+        data = self._start_job(job)
+        if data is not None:
+            self._finish_job(job, data, cache_hit=True)
+            return
+        if self._is_failed(job.key):
+            self._finish_job(job, None)
+            return
+        try:
+            data = generator.generate(
+                job.path,
+                job.kind,
+                job.edge,
+                full_decode_gate=FULL_DECODE_GATE,
+            )
+        except Exception:
+            data = None
+        self._finish_job(job, data)
 
     # ------------------------------------------------------------ 内存缓存与回调
 

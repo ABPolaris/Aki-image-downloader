@@ -6,13 +6,21 @@ import io
 import os
 import shutil
 import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, JpegImagePlugin
 
 from aki_image_downloader.core.models import MediaKind
 from aki_image_downloader.thumbnails import generator
+
+import gi
+
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf  # noqa: E402
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
@@ -80,6 +88,31 @@ def _make_video(path: Path, parts: list[tuple[str, float]]) -> None:
 
 def _center_rgb(image: Image.Image) -> tuple[int, int, int]:
     return image.convert("RGB").getpixel((image.width // 2, image.height // 2))
+
+
+class _CountingGate:
+    """带并发计数和上限的闸门，模拟 service 里的 Semaphore。"""
+
+    def __init__(self, limit: int) -> None:
+        self._semaphore = threading.Semaphore(limit)
+        self._lock = threading.Lock()
+        self.entries = 0
+        self.active = 0
+        self.max_active = 0
+
+    def __enter__(self):
+        self._semaphore.acquire()
+        with self._lock:
+            self.entries += 1
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        return self
+
+    def __exit__(self, *_exc):
+        with self._lock:
+            self.active -= 1
+        self._semaphore.release()
+        return False
 
 
 def test_classify_photo_raw_video() -> None:
@@ -242,3 +275,168 @@ def test_raw_half_decode_optional(monkeypatch) -> None:
         monkeypatch.setattr(generator, "_dcraw_half", lambda _path, _edge: None)
         fallback = _open_png(generator.generate(path, MediaKind.RAW, edge=128))
         assert max(fallback.size) <= 128
+
+
+def test_full_decode_gate_limits_concurrency(tmp_path: Path, monkeypatch) -> None:
+    paths = [_make_image(tmp_path / f"g{i}.png", size=(16, 16)) for i in range(6)]
+    gate = _CountingGate(2)
+    monkeypatch.setattr(
+        generator,
+        "_pixbuf_get_file_info",
+        lambda _path: (None, 16, 16),
+    )
+
+    def slow_scale(_path, _width, _height):
+        time.sleep(0.08)
+        return GdkPixbuf.Pixbuf.new_from_file(str(paths[0]))
+
+    monkeypatch.setattr(generator, "_pixbuf_at_scale", slow_scale)
+
+    def run(path: Path):
+        return generator.generate(
+            path, MediaKind.PHOTO, 64, full_decode_gate=gate
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(run, paths))
+    assert all(result is not None for result in results)
+    assert gate.entries == 6
+    assert gate.max_active == 2
+
+
+def test_at_scale_failure_fallback_is_gated(tmp_path: Path, monkeypatch) -> None:
+    path = _make_image(tmp_path / "fallback.png", size=(16, 16))
+    gate = _CountingGate(1)
+    monkeypatch.setattr(
+        generator,
+        "_pixbuf_get_file_info",
+        lambda _path: (None, 16, 16),
+    )
+    scale_calls: list[int] = []
+
+    def fail_scale(*_args, **_kwargs):
+        scale_calls.append(1)
+        raise RuntimeError("loader does not support scaling")
+
+    monkeypatch.setattr(generator, "_pixbuf_at_scale", fail_scale)
+    monkeypatch.setattr(
+        generator,
+        "_pixbuf_from_file",
+        lambda _path: GdkPixbuf.Pixbuf.new_from_file(str(path)),
+    )
+    data = generator.generate(path, MediaKind.PHOTO, 64, full_decode_gate=gate)
+    assert data is not None
+    assert gate.entries == 1
+    assert len(scale_calls) == 1
+
+
+def test_embedded_preview_is_not_gated(tmp_path: Path) -> None:
+    main = _make_image(tmp_path / "main.jpg", color=(10, 20, 200))
+    thumbnail = _make_image(
+        tmp_path / "thumb.jpg", size=(160, 120), color=(255, 0, 0)
+    )
+    _add_exif(main, orientation=6, thumbnail=thumbnail.read_bytes())
+    gate = _CountingGate(1)
+
+    preview = generator.extract_preview(main, 256, full_decode_gate=gate)
+    assert preview is not None
+    assert gate.entries == 0
+
+    data = generator.generate(main, MediaKind.PHOTO, 256, full_decode_gate=gate)
+    assert data is not None
+    assert gate.entries == 0
+
+
+def test_jpeg_uses_pillow_draft_without_gate(
+    tmp_path: Path, monkeypatch
+) -> None:
+    path = _make_image(tmp_path / "draft.jpg", size=(1024, 768))
+    draft_calls: list[tuple[str | None, tuple[int, int]]] = []
+    original_draft = JpegImagePlugin.JpegImageFile.draft
+
+    def recording_draft(self, mode, size):
+        draft_calls.append((mode, size))
+        return original_draft(self, mode, size)
+
+    monkeypatch.setattr(JpegImagePlugin.JpegImageFile, "draft", recording_draft)
+    gate = _CountingGate(1)
+    image = _open_png(
+        generator.generate(path, MediaKind.PHOTO, 64, full_decode_gate=gate)
+    )
+    assert image.size == (64, 48)
+    assert ("RGB", (64, 64)) in draft_calls
+    # draft 是缩放解码，不是整图解码，不进闸门。
+    assert gate.entries == 0
+
+
+def test_non_jpeg_still_uses_gate(tmp_path: Path) -> None:
+    path = _make_image(tmp_path / "plain.png")
+    gate = _CountingGate(1)
+    data = generator.generate(path, MediaKind.PHOTO, 64, full_decode_gate=gate)
+    assert data is not None
+    assert gate.entries == 1
+
+
+def test_jpeg_draft_failure_falls_back_to_gated_pixbuf(
+    tmp_path: Path, monkeypatch
+) -> None:
+    path = _make_image(tmp_path / "fallback.jpg")
+    monkeypatch.setattr(generator, "_pillow_draft_jpeg", lambda _path, _edge: None)
+    gate = _CountingGate(1)
+    image = _open_png(
+        generator.generate(path, MediaKind.PHOTO, 64, full_decode_gate=gate)
+    )
+    assert image.size == (64, 48)
+    assert gate.entries == 1
+
+
+def test_gly_path_is_gated(tmp_path: Path) -> None:
+    path = tmp_path / "sample.avif"
+    try:
+        Image.new("RGB", (400, 300), (1, 100, 1)).save(path)
+    except Exception:
+        pytest.skip("当前 Pillow 不支持写入 AVIF")
+    gate = _CountingGate(1)
+    data = generator.generate(path, MediaKind.PHOTO, 64, full_decode_gate=gate)
+    assert data is not None
+    assert gate.entries >= 1
+
+
+def test_pillow_fallback_is_gated(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "fallback.avif"
+    try:
+        Image.new("RGB", (400, 300), (1, 100, 1)).save(path)
+    except Exception:
+        pytest.skip("当前 Pillow 不支持写入 AVIF")
+    monkeypatch.setattr(generator, "_gly_decode", lambda *_a, **_k: None)
+    monkeypatch.setattr(generator, "_gtk_texture_decode", lambda *_a, **_k: None)
+    monkeypatch.setattr(generator, "_pixbuf_decode", lambda *_a, **_k: None)
+    gate = _CountingGate(1)
+    data = generator.generate(path, MediaKind.PHOTO, 64, full_decode_gate=gate)
+    assert data is not None
+    assert gate.entries == 1
+
+
+def test_decode_heavy_does_not_use_gate(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        generator, "_video_frame", lambda _path, _edge: b"video-frame"
+    )
+    monkeypatch.setattr(
+        generator, "_raw_half_decode", lambda _path, _edge: b"raw-half"
+    )
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"")
+    raw = tmp_path / "r.dng"
+    raw.write_bytes(b"")
+    gate = _CountingGate(1)
+    assert (
+        generator.decode_heavy(
+            video, MediaKind.VIDEO, 64, full_decode_gate=gate
+        )
+        == b"video-frame"
+    )
+    assert (
+        generator.decode_heavy(raw, MediaKind.RAW, 64, full_decode_gate=gate)
+        == b"raw-half"
+    )
+    assert gate.entries == 0

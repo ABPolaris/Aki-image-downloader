@@ -293,7 +293,9 @@ class PlanEntry:
     item: SnapshotItem
     action: PlanAction
     dest_name: str | None = None  # 解析出的最终目标文件名（含可能的 _N 后缀）
-    renamed: bool = False  # 是否因冲突加了 _N 后缀
+    # 解析出的目标名是否带 _N 后缀。统计"冲突改名"时只数 action 为 COPY 的项；
+    # 主文件在 _N 候选名上被判为已存在时也是 True。
+    renamed: bool = False
     reason: str = ""  # 跳过或失败的原因（面向用户）
 
 

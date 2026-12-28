@@ -13,7 +13,7 @@ from PIL import Image
 
 from aki_image_downloader import __version__
 from aki_image_downloader.core.models import MediaKind
-from aki_image_downloader.thumbnails import generator
+from aki_image_downloader.thumbnails import generator, service as service_module
 from aki_image_downloader.thumbnails.cache import ThumbnailCache, make_key
 from aki_image_downloader.thumbnails.service import ThumbnailService
 
@@ -255,9 +255,9 @@ def test_failed_thumbnail_is_not_retried_and_does_not_affect_others(
     calls: list[str] = []
     original = generator.generate
 
-    def counting(path, kind, edge=256):
+    def counting(path, kind, edge=256, full_decode_gate=None):
         calls.append(Path(path).name)
-        return original(path, kind, edge)
+        return original(path, kind, edge, full_decode_gate=full_decode_gate)
 
     monkeypatch.setattr(generator, "generate", counting)
     seen: list[tuple[str, bytes | None]] = []
@@ -296,7 +296,7 @@ def test_photo_worker_limit(tmp_path: Path, make_service, monkeypatch) -> None:
     lock = threading.Lock()
     state = {"active": 0, "max": 0}
 
-    def fake(_path, _kind, edge=256):
+    def fake(_path, _kind, edge=256, full_decode_gate=None):
         with lock:
             state["active"] += 1
             state["max"] = max(state["max"], state["active"])
@@ -316,18 +316,18 @@ def test_photo_worker_limit(tmp_path: Path, make_service, monkeypatch) -> None:
     assert state["max"] == 2
 
 
-def test_heavy_worker_limit_is_one(tmp_path: Path, make_service, monkeypatch) -> None:
+def test_video_worker_limit_is_one(tmp_path: Path, make_service, monkeypatch) -> None:
     paths: list[Path] = []
     for index in range(4):
-        path = tmp_path / f"r{index}.dng"
+        path = tmp_path / f"v{index}.mp4"
         path.write_bytes(b"")
         paths.append(path)
-    # 照片并发设大也不影响 RAW/视频类的固定并发 1。
+    # 照片并发设大也不影响视频抽帧的固定并发 1。
     service = make_service(cache=_cache(tmp_path), photo_workers=8)
     lock = threading.Lock()
     state = {"active": 0, "max": 0}
 
-    def fake(_path, _kind, edge=256):
+    def fake(_path, _kind, edge=256, full_decode_gate=None):
         with lock:
             state["active"] += 1
             state["max"] = max(state["max"], state["active"])
@@ -343,13 +343,198 @@ def test_heavy_worker_limit_is_one(tmp_path: Path, make_service, monkeypatch) ->
             service,
             path,
             seen.append,
-            kind=MediaKind.RAW,
+            kind=MediaKind.VIDEO,
             edge=64,
             persistent=False,
         )
     _wait_for(seen, 4)
     assert seen == [b"heavy"] * 4
     assert state["max"] == 1
+
+
+def test_raw_preview_follows_photo_worker_limit(
+    tmp_path: Path, make_service, monkeypatch
+) -> None:
+    paths: list[Path] = []
+    for index in range(6):
+        path = tmp_path / f"r{index}.dng"
+        path.write_bytes(b"")
+        paths.append(path)
+    service = make_service(cache=_cache(tmp_path), photo_workers=2)
+    lock = threading.Lock()
+    state = {"active": 0, "max": 0}
+    heavy_calls: list[int] = []
+
+    def fake_preview(_path, _edge=256, full_decode_gate=None):
+        with lock:
+            state["active"] += 1
+            state["max"] = max(state["max"], state["active"])
+        time.sleep(0.08)
+        with lock:
+            state["active"] -= 1
+        return b"preview"
+
+    def fake_heavy(*_args, **_kwargs):
+        heavy_calls.append(1)
+        return b"raw"
+
+    monkeypatch.setattr(generator, "extract_preview", fake_preview)
+    monkeypatch.setattr(generator, "decode_heavy", fake_heavy)
+    seen: list[bytes | None] = []
+    for path in paths:
+        _request(
+            service,
+            path,
+            seen.append,
+            kind=MediaKind.RAW,
+            edge=64,
+            persistent=False,
+        )
+    _wait_for(seen, 6)
+    assert seen == [b"preview"] * 6
+    assert state["max"] == 2
+    assert heavy_calls == []
+
+
+def test_raw_without_preview_falls_back_to_single_heavy_worker(
+    tmp_path: Path, make_service, monkeypatch
+) -> None:
+    paths: list[Path] = []
+    for index in range(4):
+        path = tmp_path / f"r{index}.dng"
+        path.write_bytes(b"")
+        paths.append(path)
+    # 照片并发设大也不影响 RAW 兜底解码的固定并发 1。
+    service = make_service(cache=_cache(tmp_path), photo_workers=8)
+    lock = threading.Lock()
+    state = {"active": 0, "max": 0}
+    preview_calls: list[int] = []
+
+    def fake_preview(_path, _edge=256, full_decode_gate=None):
+        preview_calls.append(1)
+        return None
+
+    def fake_heavy(_path, _kind, _edge=256, full_decode_gate=None):
+        with lock:
+            state["active"] += 1
+            state["max"] = max(state["max"], state["active"])
+        time.sleep(0.05)
+        with lock:
+            state["active"] -= 1
+        return b"raw"
+
+    def fail_generate(*_args, **_kwargs):
+        raise AssertionError("RAW 不应走 generate 的全链路")
+
+    monkeypatch.setattr(generator, "extract_preview", fake_preview)
+    monkeypatch.setattr(generator, "decode_heavy", fake_heavy)
+    monkeypatch.setattr(generator, "generate", fail_generate)
+    seen: list[bytes | None] = []
+    for path in paths:
+        _request(
+            service,
+            path,
+            seen.append,
+            kind=MediaKind.RAW,
+            edge=64,
+            persistent=False,
+        )
+    _wait_for(seen, 4)
+    assert seen == [b"raw"] * 4
+    assert len(preview_calls) == 4
+    assert state["max"] == 1
+
+
+def test_raw_preview_failure_releases_photo_worker_without_early_callback(
+    tmp_path: Path, make_service, monkeypatch
+) -> None:
+    raw = tmp_path / "r.dng"
+    raw.write_bytes(b"")
+    photo = _make_png(tmp_path / "p.png", size=(16, 16))
+    service = make_service(cache=_cache(tmp_path), photo_workers=1)
+    heavy_started = threading.Event()
+    release = threading.Event()
+    preview_calls: list[int] = []
+    decode_calls: list[int] = []
+
+    def fake_preview(_path, _edge=256, full_decode_gate=None):
+        preview_calls.append(1)
+        return None
+
+    def fake_heavy(_path, _kind, _edge=256, full_decode_gate=None):
+        decode_calls.append(1)
+        heavy_started.set()
+        assert release.wait(5)
+        return b"raw"
+
+    def fake_generate(_path, _kind, _edge=256, full_decode_gate=None):
+        return b"photo"
+
+    monkeypatch.setattr(generator, "extract_preview", fake_preview)
+    monkeypatch.setattr(generator, "decode_heavy", fake_heavy)
+    monkeypatch.setattr(generator, "generate", fake_generate)
+    raw_seen: list[bytes | None] = []
+    photo_seen: list[bytes | None] = []
+
+    _request(
+        service,
+        raw,
+        raw_seen.append,
+        kind=MediaKind.RAW,
+        edge=64,
+        persistent=False,
+    )
+    assert heavy_started.wait(2), "预览失败后没有转进 heavy 队列"
+    # 交接时不能提前回调；同一任务仍算在途，重复请求共用它。
+    assert raw_seen == []
+    _request(
+        service,
+        raw,
+        raw_seen.append,
+        kind=MediaKind.RAW,
+        edge=64,
+        persistent=False,
+    )
+    # 照片工作线程已经释放，可以处理别的照片，即使 heavy 还堵着。
+    _request(service, photo, photo_seen.append, edge=64, persistent=False)
+    _wait_for(photo_seen, 1, timeout=2.0)
+    assert photo_seen == [b"photo"]
+    assert raw_seen == []
+
+    release.set()
+    _wait_for(raw_seen, 2)
+    assert raw_seen == [b"raw", b"raw"]
+    assert len(preview_calls) == 1
+    assert len(decode_calls) == 1
+
+
+def test_service_full_decode_gate_limits_concurrency(
+    tmp_path: Path, make_service, monkeypatch
+) -> None:
+    assert service_module.MAX_FULL_DECODES == 2
+    paths = [_make_png(tmp_path / f"g{i}.png", size=(16, 16)) for i in range(6)]
+    service = make_service(cache=_cache(tmp_path), photo_workers=8)
+    lock = threading.Lock()
+    state = {"active": 0, "max": 0}
+
+    def fake(_path, _kind, _edge=256, full_decode_gate=None):
+        assert full_decode_gate is service_module.FULL_DECODE_GATE
+        with full_decode_gate:
+            with lock:
+                state["active"] += 1
+                state["max"] = max(state["max"], state["active"])
+            time.sleep(0.08)
+            with lock:
+                state["active"] -= 1
+        return b"gated"
+
+    monkeypatch.setattr(generator, "generate", fake)
+    seen: list[bytes | None] = []
+    for path in paths:
+        _request(service, path, seen.append, edge=64, persistent=False)
+    _wait_for(seen, 6)
+    assert seen == [b"gated"] * 6
+    assert state["max"] == 2
 
 
 def test_set_photo_workers_changes_concurrency(
@@ -360,7 +545,7 @@ def test_set_photo_workers_changes_concurrency(
     lock = threading.Lock()
     state = {"active": 0, "max": 0}
 
-    def fake(_path, _kind, edge=256):
+    def fake(_path, _kind, edge=256, full_decode_gate=None):
         with lock:
             state["active"] += 1
             state["max"] = max(state["max"], state["active"])
@@ -433,7 +618,7 @@ def test_shutdown_does_not_block_and_callbacks_still_arrive(
     started = threading.Event()
     release = threading.Event()
 
-    def fake(path, _kind, edge=256):
+    def fake(path, _kind, edge=256, full_decode_gate=None):
         if Path(path) == first:
             started.set()
             assert release.wait(5)
