@@ -305,6 +305,8 @@ class ImportRequest:
     files: tuple[MediaFile, ...]  # 本批要导入的主文件
     sidecars: tuple[FileEntry, ...]  # 扫描到的全部附属文件；按归属只取主文件在本批内的
     target_root: Path
+    # 设置目标目录时记下的目标卷标识；导入开始前据此重新校验（4.5）。None 表示没有记录过。
+    target_volume: VolumeIdentity | None
     subfolder: SubfolderSetting
     time_offset: TimeOffsetSetting
     include_sidecars: bool
@@ -383,6 +385,11 @@ class ImportSummary:
     sidecar_skips: tuple[SkipRecord, ...] = ()
     failures: tuple[FailureRecord, ...] = ()
     report_path: Path | None = None  # 没有冲突、附属文件跳过和失败时不生成报告
+    # 开始前被拒绝（目标卷校验不通过、目标不可写、空间不足）：没有复制任何文件，也没有创建任何目录
+    refused: bool = False
+    refused_reason: str = ""
+    needed_bytes: int = 0  # 空间预检时实际要复制的总大小（含附属文件）
+    free_bytes: int = 0  # 空间预检时目标卷的剩余空间
     aborted: bool = False  # 用户取消，或源/目标设备中途被拔出
     aborted_reason: str = ""
     pending_cleanup: bool = False  # 目标卷不可访问，残留临时文件转为待清理
@@ -404,4 +411,3 @@ class ImportFinished:
 
 
 ImportEvent: TypeAlias = ImportProgress | ImportFinished
-

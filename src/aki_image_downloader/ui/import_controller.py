@@ -48,6 +48,11 @@ class ImportController(GObject.Object):
         """最近一次导入的汇总。"""
         raise NotImplementedError
 
+    def last_request(self) -> ImportRequest | None:
+        """最近一次导入的请求。"重试失败项"用它保留原来的目标、子文件夹和开关设置，
+        只把 files 换成 summary.retry_files。"""
+        raise NotImplementedError
+
 
 __all__ = ["ImportController", "ImportProgress", "ImportRequest", "ImportSummary"]
 

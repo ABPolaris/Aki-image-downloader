@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from gi.repository import Adw, Gtk
@@ -16,22 +14,16 @@ if TYPE_CHECKING:
     from ..app import AppContext
 
 
-@dataclass
-class SettingsHooks:
-    """设置窗口里会改动主窗口状态的按钮和开关，由主窗口提供。"""
-
-    # 设置项被修改，参数是 Settings 的字段名
-    on_settings_changed: Callable[[str], None]
-    # 时间页的设置被修改（主窗口据此刷新时间偏移标记和日期）
-    on_time_offset_changed: Callable[[], None]
-    clear_thumbnails: Callable[[], None]
-    clear_scan_cache: Callable[[], None]
-    open_log_dir: Callable[[], None]
-    clear_logs: Callable[[], None]
-
-
 class SettingsWindow(Adw.PreferencesWindow):
-    def __init__(self, parent: Gtk.Window, ctx: AppContext, hooks: SettingsHooks) -> None:
+    """设置窗口。
+
+    改设置一律通过 ctx.settings.set(字段名, 值)：SettingsStore 会保存并通知监听者，主窗口自己
+    订阅 ctx.settings.connect 来刷新设备列表、主题、缩略图等，这里不用管主窗口。
+    时间页的设置通过 ctx.runtime.set_time_offset(...) 替换，主窗口订阅 ctx.runtime.connect。
+    按钮直接调用服务：ctx.thumbnails.clear()、ctx.scan_cache.clear()、reports.clear_logs()、
+    reports.open_log_dir()。
+    """
+
+    def __init__(self, parent: Gtk.Window, ctx: AppContext) -> None:
         super().__init__(transient_for=parent)
         raise NotImplementedError
-
