@@ -372,6 +372,7 @@ class ImportCounts:
     exists_size_only: int = 0  # 已存在（仅大小相同）
     sidecar_skipped: int = 0
     failed: int = 0
+    unfinished: int = 0  # 中止时尚未处理的文件数（已完成的文件保留）
     bytes_copied: int = 0
 
 
