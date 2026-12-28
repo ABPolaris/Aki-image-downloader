@@ -73,12 +73,14 @@ def copy_fd(
     *,
     cancel: CancelToken | None = None,
     on_bytes: Callable[[int], None] | None = None,
+    hasher: Callable[[bytes], None] | None = None,
     chunk_size: int = COPY_CHUNK_SIZE,
 ) -> int:
     """把 src_fd 的内容流式复制到 dst_fd，返回复制的字节数。
 
     不在内存里缓存完整文件。取消时抛 core.cancel.Cancelled。
     on_bytes(本次新增的字节数) 用来报告进度。
+    hasher(从源读到的每个数据块) 用来边读边算源文件的哈希（4.7：这一步不额外读源盘）。
     """
     raise NotImplementedError
 
@@ -91,4 +93,3 @@ def hash_file(
 ) -> str:
     """整读文件算内容哈希（xxh3_128，十六进制），用于哈希校验（4.6、4.7）。"""
     raise NotImplementedError
-
