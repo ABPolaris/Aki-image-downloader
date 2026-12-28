@@ -353,21 +353,26 @@ def _match_udisks_block(
 def volume_identity(path: Path) -> VolumeIdentity | None:
     """path 所在文件系统的标识（4.5），供 target.identify_volume 使用。
 
-    取最深的已存在祖先目录所在的文件系统：挂载点、文件系统类型来自 mounts.find_mount；
-    UUID、卷标优先取 udisks2，取不到时用 mounts 的结果（mounts 依赖 /dev/disk/by-uuid，
-    在没有这些链接的环境里会是 None / 空串，这时必须以 udisks2 为准）。
+    取最深的已存在祖先目录所在的文件系统：挂载点来自 mounts.find_mount；
+    文件系统类型、UUID、卷标优先取 udisks2，取不到时用 mounts 的结果（mounts 依赖
+    /dev/disk/by-uuid，在没有这些链接的环境里会是 None / 空串，这时必须以 udisks2 为准）。
+    文件系统类型用 udisks2 的 IdType 可避免把 ntfs 等报成 fuseblk（naming 依赖它判断
+    目标文件系统的命名限制）。
     UUID 缺失或全 0 时 total_bytes 记总容量（os.statvfs），否则为 None。
     path 不在任何文件系统上时返回 None。
     """
     entry = mounts.find_mount(path)
     if entry is None:
         return None
+    fs_type = entry.fs_type
     uuid = entry.uuid
     label = entry.label
     blocks = _read_udisks_blocks()
     if blocks:
         block = _match_udisks_block(entry, blocks)
         if block is not None:
+            if block.fs_type:
+                fs_type = block.fs_type
             udisks_uuid = _clean_uuid(block.uuid)
             if udisks_uuid is not None:
                 uuid = udisks_uuid
@@ -378,7 +383,7 @@ def volume_identity(path: Path) -> VolumeIdentity | None:
         total_bytes = _filesystem_total_bytes(path)
     return VolumeIdentity(
         mount_point=os.fspath(entry.mount_point),
-        fs_type=entry.fs_type,
+        fs_type=fs_type,
         uuid=uuid,
         label=label,
         total_bytes=total_bytes,

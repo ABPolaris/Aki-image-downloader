@@ -7,14 +7,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-from gi.repository import GObject
+from gi.repository import GObject, Gtk
 
 from ..core.models import ImportProgress, ImportRequest, ImportSummary
-
-if TYPE_CHECKING:
-    from ..app import AppContext
 
 
 class ImportController(GObject.Object):
@@ -27,7 +22,7 @@ class ImportController(GObject.Object):
         "finished": (GObject.SignalFlags.RUN_FIRST, None, (object,)),
     }
 
-    def __init__(self, ctx: AppContext) -> None:
+    def __init__(self) -> None:
         super().__init__()
         raise NotImplementedError
 
@@ -36,8 +31,12 @@ class ImportController(GObject.Object):
         """是否有导入任务在跑。"""
         raise NotImplementedError
 
-    def start(self, request: ImportRequest) -> bool:
-        """发起导入。已有任务在跑时返回 False。成功时发 started 信号并显示导入窗口。"""
+    def start(self, request: ImportRequest, parent: Gtk.Window | None = None) -> bool:
+        """发起导入。已有任务在跑时返回 False。
+
+        成功时发 started 信号，并显示导入窗口（以 parent 为父窗口）。
+        任务在工作线程里跑；progress 和 finished 信号都在 GTK 主线程发出。
+        """
         raise NotImplementedError
 
     def cancel(self) -> None:
@@ -55,4 +54,3 @@ class ImportController(GObject.Object):
 
 
 __all__ = ["ImportController", "ImportProgress", "ImportRequest", "ImportSummary"]
-

@@ -438,6 +438,50 @@ def test_volume_identity_matches_udisks_by_mount_point(
     assert identity.label == "UDISKS-LABEL"
 
 
+def test_volume_identity_prefers_udisks_fs_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry = _mount_entry(tmp_path, fs_type="fuseblk")
+    monkeypatch.setattr(devices.mounts, "find_mount", lambda path: entry)
+
+    monkeypatch.setattr(
+        devices,
+        "_read_udisks_blocks",
+        lambda: [
+            _block(
+                "/dev/fake",
+                (str(tmp_path),),
+                fs_type="ntfs",
+            )
+        ],
+    )
+    identity = volume_identity(tmp_path)
+    assert identity is not None
+    assert identity.fs_type == "ntfs"
+
+    # udisks2 没给出类型时退回 mounts 的结果
+    monkeypatch.setattr(
+        devices,
+        "_read_udisks_blocks",
+        lambda: [
+            _block(
+                "/dev/fake",
+                (str(tmp_path),),
+                fs_type="",
+            )
+        ],
+    )
+    identity = volume_identity(tmp_path)
+    assert identity is not None
+    assert identity.fs_type == "fuseblk"
+
+    # udisks2 不可用时同样退回 mounts 的结果
+    monkeypatch.setattr(devices, "_read_udisks_blocks", lambda: None)
+    identity = volume_identity(tmp_path)
+    assert identity is not None
+    assert identity.fs_type == "fuseblk"
+
+
 def test_volume_identity_falls_back_to_mounts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
