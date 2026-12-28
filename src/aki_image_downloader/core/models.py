@@ -394,6 +394,7 @@ class ImportSummary:
     needed_bytes: int = 0  # 空间预检时实际要复制的总大小（含附属文件）
     free_bytes: int = 0  # 空间预检时目标卷的剩余空间
     aborted: bool = False  # 用户取消，或源/目标设备中途被拔出
+    cancelled: bool = False  # aborted 且 cancelled：用户点了"取消导入"；否则是设备拔出、空间不足等中止
     aborted_reason: str = ""
     pending_cleanup: bool = False  # 目标卷不可访问，残留临时文件转为待清理
     started_at: datetime | None = None
