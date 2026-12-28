@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Aki 图片下载器
+Comment=把读卡器、U 盘和移动硬盘里的照片和视频导入到目标目录
+Exec=aki-image-downloader
+Icon=io.github.ABPolaris.AkiImageDownloader
+Terminal=false
+Categories=Graphics;Photography;
+StartupNotify=true

@@ -37,6 +37,8 @@ def identify_volume(path: Path) -> VolumeIdentity | None:
     """path 所在文件系统的标识：取最深的已存在祖先目录所在的文件系统（mounts.find_mount）。
 
     UUID 缺失或全 0 时 total_bytes 记总容量，否则为 None。
+    实现上委托给 devices.volume_identity（在里面按需延迟导入 devices，测试里可以
+    monkeypatch devices.volume_identity）。
     """
     raise NotImplementedError
 
@@ -141,4 +143,3 @@ class TargetRoot:
     def free_bytes(self) -> int:
         """目标卷的剩余空间。"""
         raise NotImplementedError
-

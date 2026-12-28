@@ -1,0 +1,27 @@
+#!/bin/sh
+# Aki-image-downloader 启动脚本：定位仓库根目录，把 src 加进 PYTHONPATH 后启动。
+# 从仓库里直接运行，或由 install.sh 符号链接到 ~/.local/bin 后运行都适用。
+set -eu
+
+script=$0
+case $script in
+    */*) ;;
+    *) script=$(command -v "$script") || exit 1 ;;
+esac
+
+# 跟随符号链接，找到仓库里的真实脚本位置。
+while [ -L "$script" ]; do
+    script_dir=$(CDPATH= cd -- "$(dirname -- "$script")" && pwd)
+    link_target=$(readlink "$script")
+    case $link_target in
+        /*) script=$link_target ;;
+        *) script=$script_dir/$link_target ;;
+    esac
+done
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$script")" && pwd)
+repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
+
+PYTHONPATH="$repo_root/src${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH
+exec python3 -m aki_image_downloader "$@"
