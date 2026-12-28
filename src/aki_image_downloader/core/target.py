@@ -13,7 +13,6 @@ from __future__ import annotations
 import errno
 import os
 import stat
-from dataclasses import dataclass
 from pathlib import Path
 
 from . import fsops, mounts
@@ -146,21 +145,13 @@ def check_target(
     return TargetStatus.OK
 
 
-@dataclass(frozen=True, slots=True)
-class DirHandle:
-    """目标根下的一个已打开目录。"""
-
-    fd: int
-    rel_dir: str  # 相对目标根，"" 表示目标根本身
-    path: Path  # 绝对路径，仅用于报错和报告
-
-
 class TargetRoot:
     """导入期间持有的目标根目录（4.5 写入时绑定）。
 
     用作上下文管理器：open() 打开目标根句柄并校验它与 volume 是同一个文件系统，
     close() 关闭。list_dir / stat / path_of 只读，不创建任何东西；
-    ensure_dir / create_temp / finalize 是写入，每次操作前都重新校验当前目录与目标卷是同一文件系统。
+    ensure_dir / create_temp / finalize 是写入，每次操作前都重新校验当前目录与目标卷是同一文件系统；
+    ensure_dir 返回绝对路径，不保留目录句柄。
     """
 
     def __init__(self, root: Path, volume: VolumeIdentity) -> None:
@@ -168,8 +159,6 @@ class TargetRoot:
         self.volume = volume
         self._fd: int | None = None
         self._dev: int | None = None
-        # ensure_dir 返回的目录句柄由 TargetRoot 持有，close() 时统一关闭
-        self._handles: dict[str, DirHandle] = {}
 
     def __enter__(self) -> TargetRoot:
         self.open()
@@ -199,16 +188,22 @@ class TargetRoot:
 
         if st is None:
             try:
-                os.makedirs(root, exist_ok=True)
+                fd = self._open_missing_root()
+            except TargetError:
+                raise
             except OSError as exc:
                 raise TargetError(f"无法创建目标目录：{exc}") from exc
-            # 创建后再确认一次：避免校验后目标卷被拔掉，目录建到了别的文件系统上
-            self._check_volume(root)
-
-        try:
-            fd = fsops.open_dir_nofollow(root)
-        except OSError as exc:
-            raise TargetError(f"无法打开目标目录：{exc}") from exc
+            try:
+                # 创建后再确认一次：避免校验后目标卷被拔掉，目录建到了别的文件系统上
+                self._check_volume(root)
+            except BaseException:
+                os.close(fd)
+                raise
+        else:
+            try:
+                fd = fsops.open_dir_nofollow(root)
+            except OSError as exc:
+                raise TargetError(f"无法打开目标目录：{exc}") from exc
         try:
             writable = _is_writable_dir(root)
         except OSError:
@@ -224,6 +219,59 @@ class TargetRoot:
         self._fd = fd
         self._dev = dev
 
+    def _open_missing_root(self) -> int:
+        """目标根不存在时，从文件系统根逐级用 *at 打开/创建它，返回打开目标的 fd。
+
+        不跟随任何符号链接：已有组件里的符号链接、非目录都会抛 TargetError，且不创建任何东西。
+        从第一个缺失的层级开始逐级 mkdir + open，并校验新目录与最深已存在祖先的 st_dev 一致。
+        """
+        anchor = self.root.anchor or "/"
+        try:
+            current = fsops.open_dir_nofollow(Path(anchor))
+        except OSError as exc:
+            raise TargetError(f"无法打开目标路径的根目录：{exc}") from exc
+        creation_dev: int | None = None
+        try:
+            for part in self.root.parts[1:]:
+                try:
+                    child = fsops.open_subdir_nofollow(current, part)
+                except FileNotFoundError:
+                    if creation_dev is None:
+                        creation_dev = os.fstat(current).st_dev
+                    try:
+                        fsops.mkdir_at(current, part)
+                    except FileExistsError as exc:
+                        raise TargetError(
+                            f"目标路径被非目录条目占用：{part}"
+                        ) from exc
+                    except OSError as exc:
+                        raise TargetError(f"无法创建目标目录：{exc}") from exc
+                    try:
+                        child = fsops.open_subdir_nofollow(current, part)
+                    except OSError as exc:
+                        raise TargetError(f"无法打开目标目录：{exc}") from exc
+                except OSError as exc:
+                    raise TargetError(
+                        f"目标路径不是目录或包含符号链接：{part}"
+                    ) from exc
+
+                if creation_dev is not None and not fsops.same_filesystem(
+                    child, creation_dev
+                ):
+                    os.close(child)
+                    raise TargetError(
+                        "新建的目标目录不在目标卷上（进入了其他文件系统）"
+                    )
+                os.close(current)
+                current = child
+            return current
+        except BaseException:
+            try:
+                os.close(current)
+            except OSError:
+                pass
+            raise
+
     def _check_volume(self, path: Path) -> None:
         try:
             actual = identify_volume(path)
@@ -235,13 +283,6 @@ class TargetRoot:
             raise TargetError("目标目录不在目标卷上（目标盘未挂载或已更换）")
 
     def close(self) -> None:
-        handles = list(self._handles.values())
-        self._handles.clear()
-        for handle in handles:
-            try:
-                os.close(handle.fd)
-            except OSError:
-                pass
         if self._fd is not None:
             try:
                 os.close(self._fd)
@@ -435,8 +476,8 @@ class TargetRoot:
 
     # ---------------------------------------------------------------- 写操作
 
-    def ensure_dir(self, rel_dir: str) -> DirHandle:
-        """逐级校验并创建子目录，返回已打开的目录句柄。
+    def ensure_dir(self, rel_dir: str) -> Path:
+        """逐级校验并创建子目录，返回该目录的绝对路径（目录句柄在返回前关闭）。
 
         从目标根开始逐级打开（不跟随符号链接），每级校验与目标卷同一文件系统，通过后才创建下一级。
         任何一级是符号链接、嵌套挂载点或与目标卷不在同一个文件系统时抛 TargetDirError；
@@ -446,34 +487,8 @@ class TargetRoot:
         self._require_alive()
         parts = self._rel_parts(rel_dir)
         fd = self._resolve_dir(parts, create=True)
-        cached = self._handles.get(rel_dir)
-        if cached is not None:
-            try:
-                old_st = os.fstat(cached.fd)
-                new_st = os.fstat(fd)
-            except OSError:
-                old_st = None
-                new_st = None
-            if (
-                old_st is not None
-                and new_st is not None
-                and old_st.st_dev == new_st.st_dev
-                and old_st.st_ino == new_st.st_ino
-            ):
-                # 校验通过且还是同一个目录：沿用旧句柄，避免调用方手里的 fd 失效
-                os.close(fd)
-                return cached
-            try:
-                os.close(cached.fd)
-            except OSError:
-                pass
-        handle = DirHandle(
-            fd=fd,
-            rel_dir=rel_dir,
-            path=self.root / rel_dir if rel_dir else self.root,
-        )
-        self._handles[rel_dir] = handle
-        return handle
+        os.close(fd)
+        return self.root / rel_dir if rel_dir else self.root
 
     def create_temp(self, rel_dir: str, temp_name: str) -> int:
         """在子目录里独占创建临时文件，返回可写 fd。rel_dir 必须已经 ensure_dir 过。"""

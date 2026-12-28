@@ -249,7 +249,17 @@ def test_subfolder_rel_dir_modes() -> None:
 
 @pytest.mark.parametrize(
     "fs_type",
-    ["exfat", "ntfs", "ntfs3", "vfat", "fat", "fat32", "fat16", "msdos"],
+    [
+        "exfat",
+        "ntfs",
+        "ntfs3",
+        "vfat",
+        "fat",
+        "fat32",
+        "fat16",
+        "msdos",
+        "fuseblk",
+    ],
 )
 def test_invalid_name_reason_restricted_filesystems(fs_type: str) -> None:
     assert invalid_name_reason("IMG_1234.JPG", fs_type) is None
@@ -280,7 +290,7 @@ def test_invalid_name_reason_restricted_filesystems(fs_type: str) -> None:
 
 
 def test_invalid_name_reason_ignores_non_restricted_filesystems() -> None:
-    for fs_type in ["ext4", "btrfs", "xfs", "fuseblk"]:
+    for fs_type in ["ext4", "btrfs", "xfs"]:
         for name in ["CON.JPG", "a:b.jpg", "a\x07b", "trailing.", "CON"]:
             assert invalid_name_reason(name, fs_type) is None
 
@@ -531,6 +541,24 @@ def test_reader_called_only_for_same_name_or_candidates(target_env) -> None:
     plan = build_plan(_snapshot(target, volume, items), target, reader=reader)
     assert [entry.action for entry in plan] == [PlanAction.COPY]
     assert called == []
+
+
+def test_reader_exception_is_treated_as_missing_time(target_env) -> None:
+    target, root, volume = target_env()
+    _put(root, "IMG_0001.JPG", b"x" * 10)
+
+    def reader(path: Path) -> RawTime | None:
+        raise RuntimeError("读取器坏了")
+
+    items = [
+        _main(_media("IMG_0001.JPG", size=10, raw=EXIF_A)),
+        _main(_media("IMG_0002.JPG", size=10, raw=EXIF_A)),
+    ]
+    plan = build_plan(_snapshot(target, volume, items), target, reader=reader)
+    assert [entry.action for entry in plan] == [
+        PlanAction.SKIP_EXISTS_SIZE_ONLY,
+        PlanAction.COPY,
+    ]
 
 
 def test_time_offset_does_not_affect_conflict_decision(target_env) -> None:

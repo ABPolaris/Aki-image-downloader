@@ -34,7 +34,9 @@ MAX_NAME_BYTES = 255
 MAX_PATH_BYTES = 4095
 
 # 目标文件系统类型（小写）→ 该文件系统上不合法的源文件名（4.6）
-RESTRICTED_FS_TYPES: tuple[str, ...] = ("exfat", "ntfs", "ntfs3", "vfat", "fat", "fat32", "fat16", "msdos")
+RESTRICTED_FS_TYPES: tuple[str, ...] = (
+    "exfat", "ntfs", "ntfs3", "vfat", "fat", "fat32", "fat16", "msdos", "fuseblk",
+)
 WINDOWS_RESERVED_NAMES: tuple[str, ...] = (
     "CON", "PRN", "AUX", "NUL",
     "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
@@ -338,7 +340,8 @@ def build_plan(
         if reader is not None:
             try:
                 raw = reader(path)
-            except OSError:
+            except Exception:
+                # 读取器出问题不能让整批计划失败，按读不到时间处理
                 raw = None
         reader_cache[path] = raw
         return raw

@@ -54,6 +54,24 @@ def _source(block_device: str = "/dev/sdb1") -> SourceDevice:
     return SourceDevice(block_device=block_device, mount_point=Path("/mnt/source"))
 
 
+def _open_fds_under(path: Path) -> set[int]:
+    """当前进程里指向 path 之下（含 path）的 fd 集合；没有 /proc 时跳过。"""
+    try:
+        names = os.listdir("/proc/self/fd")
+    except OSError:
+        pytest.skip("没有 /proc/self/fd")
+    base = os.path.realpath(path)
+    result: set[int] = set()
+    for name in names:
+        try:
+            target = os.readlink(f"/proc/self/fd/{name}")
+        except OSError:
+            continue
+        if target == base or target.startswith(base + os.sep):
+            result.add(int(name))
+    return result
+
+
 # ---------------------------------------------------------------- 卷标识
 
 
@@ -309,7 +327,59 @@ def test_open_not_writable(
         root.chmod(0o700)
 
 
-def test_close_is_idempotent_and_closes_handles(
+def test_open_creation_rejects_symlink_ancestor_without_creating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, volume: VolumeIdentity
+) -> None:
+    outside = tmp_path / "outside"
+    (outside / "sub").mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(outside)
+    monkeypatch.setattr(target_module, "identify_volume", lambda path: volume)
+    # 最深已存在祖先 tmp_path/link/sub 的路径中间经过符号链接
+    root = link / "sub" / "new"
+    with pytest.raises(TargetError):
+        TargetRoot(root, volume).open()
+    assert not (outside / "sub" / "new").exists()
+
+
+def test_open_creation_rejects_file_component_without_creating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, volume: VolumeIdentity
+) -> None:
+    (tmp_path / "file").write_bytes(b"x")
+    monkeypatch.setattr(target_module, "identify_volume", lambda path: volume)
+    with pytest.raises(TargetError):
+        TargetRoot(tmp_path / "file" / "new", volume).open()
+    assert (tmp_path / "file").read_bytes() == b"x"
+
+
+def test_open_creation_checks_filesystem_of_new_levels(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    volume: VolumeIdentity,
+) -> None:
+    root = tmp_path / "new" / "deeper"
+    monkeypatch.setattr(target_module, "identify_volume", lambda path: volume)
+    monkeypatch.setattr(fsops, "same_filesystem", lambda fd, dev: False)
+    with pytest.raises(TargetError):
+        TargetRoot(root, volume).open()
+    assert not root.exists()
+
+
+def test_open_existing_root_under_symlink_ancestor_keeps_working(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, volume: VolumeIdentity
+) -> None:
+    outside = tmp_path / "outside"
+    (outside / "target").mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(outside)
+    monkeypatch.setattr(target_module, "identify_volume", lambda path: volume)
+    instance = TargetRoot(link / "target", volume)
+    with instance:
+        assert instance.is_valid()
+        assert (outside / "target").is_dir()
+
+
+def test_close_is_idempotent_and_closes_root_fd(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     volume: VolumeIdentity,
@@ -319,10 +389,12 @@ def test_close_is_idempotent_and_closes_handles(
     monkeypatch.setattr(target_module, "identify_volume", lambda path: volume)
     instance = TargetRoot(root, volume)
     instance.open()
-    handle = instance.ensure_dir("d")
+    root_fd = instance._fd
+    assert root_fd is not None
+    instance.ensure_dir("d")
     instance.close()
     with pytest.raises(OSError):
-        os.fstat(handle.fd)
+        os.fstat(root_fd)
     instance.close()
     assert not instance.is_valid()
 
@@ -417,22 +489,33 @@ def test_path_of(tmp_path: Path, open_target, volume: VolumeIdentity) -> None:
 # ---------------------------------------------------------------- ensure_dir
 
 
-def test_ensure_dir_creates_nested_and_reuses_handle(
+def test_ensure_dir_creates_nested_and_returns_path(
     tmp_path: Path, open_target, volume: VolumeIdentity
 ) -> None:
     root = tmp_path / "target"
     root.mkdir()
     tr = open_target(root, volume)
-    handle = tr.ensure_dir("2024/01/02")
+    result = tr.ensure_dir("2024/01/02")
     target_dir = root / "2024" / "01" / "02"
     assert target_dir.is_dir()
-    assert handle.rel_dir == "2024/01/02"
-    assert handle.path == target_dir
-    assert stat.S_ISDIR(os.fstat(handle.fd).st_mode)
+    assert result == target_dir
+    assert result.is_absolute()
 
     again = tr.ensure_dir("2024/01/02")
-    assert again.fd == handle.fd
-    assert os.fstat(again.fd).st_ino == target_dir.stat().st_ino
+    assert again == target_dir
+
+
+def test_ensure_dir_does_not_keep_directory_fds(
+    tmp_path: Path, open_target, volume: VolumeIdentity
+) -> None:
+    root = tmp_path / "target"
+    root.mkdir()
+    tr = open_target(root, volume)
+    before = _open_fds_under(root)
+    for index in range(20):
+        path = tr.ensure_dir(f"d{index}/sub")
+        assert path.is_dir()
+    assert _open_fds_under(root) == before
 
 
 def test_ensure_dir_rejects_symlink_without_creating(
