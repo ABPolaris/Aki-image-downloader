@@ -24,6 +24,7 @@ class SettingsWindow(Adw.PreferencesWindow):
     reports.open_log_dir()。
     """
 
-    def __init__(self, parent: Gtk.Window, ctx: AppContext) -> None:
+    def __init__(self, parent: Gtk.Window, ctx: AppContext, page: str = "media") -> None:
+        """page：打开时显示哪一页，取 "media"（媒体）、"time"（时间）、"other"（其他）。"""
         super().__init__(transient_for=parent)
         raise NotImplementedError
