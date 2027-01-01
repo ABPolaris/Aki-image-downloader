@@ -65,6 +65,7 @@ class ScanScopeKind(Enum):
     COMMON = "common"  # 常见目录
     WHOLE = "whole"  # 整个分区
     COMMON_PLUS = "common_plus"  # 常见目录 + 所选文件夹
+    FOLDER_ONLY = "folder_only"  # 仅所选文件夹，不扫描常见目录
 
 
 class Theme(Enum):
@@ -239,7 +240,7 @@ class TimeOffsetSetting:
 @dataclass(frozen=True, slots=True)
 class ScanScope:
     kind: ScanScopeKind = ScanScopeKind.COMMON
-    # "选择文件夹…"选中的、相对挂载点的子路径，只在 COMMON_PLUS 时有意义
+    # 选中的、相对挂载点的子路径，只在 COMMON_PLUS 和 FOLDER_ONLY 时有意义
     extra_rel_path: str | None = None
 
 

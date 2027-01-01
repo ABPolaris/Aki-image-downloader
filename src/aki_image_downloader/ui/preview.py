@@ -526,11 +526,15 @@ class PreviewPane(Adw.Bin):
         box.set_margin_end(8)
 
         self._scope_whole_button = Gtk.Button(label="扫描整个分区")
-        self._scope_choose_button = Gtk.Button(label="选择文件夹…")
+        self._scope_extra_button = Gtk.Button(label="额外扫描文件夹")
+        self._scope_extra_button.set_tooltip_text("保留常见目录，再扫描所选文件夹")
+        self._scope_only_button = Gtk.Button(label="扫描指定文件夹")
+        self._scope_only_button.set_tooltip_text("不扫描常见目录，只扫描所选文件夹")
         self._scope_common_button = Gtk.Button(label="恢复为常见目录")
         for button, handler in (
             (self._scope_whole_button, self._on_scope_whole_clicked),
-            (self._scope_choose_button, self._on_scope_choose_clicked),
+            (self._scope_extra_button, self._on_scope_extra_clicked),
+            (self._scope_only_button, self._on_scope_only_clicked),
             (self._scope_common_button, self._on_scope_common_clicked),
         ):
             button.add_css_class("flat")
@@ -1200,9 +1204,13 @@ class PreviewPane(Adw.Bin):
         self._scope_popover.popdown()
         self._set_scope_whole()
 
-    def _on_scope_choose_clicked(self, _button: Gtk.Button) -> None:
+    def _on_scope_extra_clicked(self, _button: Gtk.Button) -> None:
         self._scope_popover.popdown()
-        self._choose_folder()
+        self._choose_folder(include_common=True)
+
+    def _on_scope_only_clicked(self, _button: Gtk.Button) -> None:
+        self._scope_popover.popdown()
+        self._choose_folder(include_common=False)
 
     def _on_scope_common_clicked(self, _button: Gtk.Button) -> None:
         self._scope_popover.popdown()
@@ -1225,8 +1233,13 @@ class PreviewPane(Adw.Bin):
         self._update_message()
         self._notify_changed()
 
-    def _scope_for_folder(self, folder: Path) -> ScanScope | None:
-        """把选中的文件夹换算成扫描范围；不在来源挂载点之内时返回 None。"""
+    def _scope_for_folder(
+        self, folder: Path, *, include_common: bool = True
+    ) -> ScanScope | None:
+        """把选中的文件夹换算成扫描范围；不在来源挂载点之内时返回 None。
+
+        include_common=True：常见目录 + 所选文件夹；False：仅所选文件夹。
+        """
         source = self._source
         if source is None:
             return None
@@ -1246,19 +1259,24 @@ class PreviewPane(Adw.Bin):
         rel_text = rel.replace(os.sep, "/")
         if rel_text == ".." or rel_text.startswith("../"):
             return None
-        return ScanScope(kind=ScanScopeKind.COMMON_PLUS, extra_rel_path=rel_text)
+        kind = (
+            ScanScopeKind.COMMON_PLUS if include_common else ScanScopeKind.FOLDER_ONLY
+        )
+        return ScanScope(kind=kind, extra_rel_path=rel_text)
 
-    def _apply_folder_choice(self, folder: Path) -> bool:
+    def _apply_folder_choice(
+        self, folder: Path, *, include_common: bool = True
+    ) -> bool:
         if self._locked or self._source is None:
             return False
-        scope = self._scope_for_folder(folder)
+        scope = self._scope_for_folder(folder, include_common=include_common)
         if scope is None:
             self._show_invalid_folder_dialog()
             return False
         self._change_scope(scope)
         return True
 
-    def _choose_folder(self) -> None:
+    def _choose_folder(self, *, include_common: bool = True) -> None:
         source = self._source
         if self._locked or source is None:
             return
@@ -1275,7 +1293,7 @@ class PreviewPane(Adw.Bin):
                 "取消",
             )
             chooser.set_current_folder(Gio.File.new_for_path(os.fspath(source.mount_point)))
-            chooser.connect("response", self._on_folder_response)
+            chooser.connect("response", self._on_folder_response, include_common)
         except Exception:
             logger.exception("打开文件夹选择器失败")
             return
@@ -1283,7 +1301,10 @@ class PreviewPane(Adw.Bin):
         chooser.show()
 
     def _on_folder_response(
-        self, chooser: Gtk.FileChooserNative, response_id: int
+        self,
+        chooser: Gtk.FileChooserNative,
+        response_id: int,
+        include_common: bool = True,
     ) -> None:
         try:
             if response_id == Gtk.ResponseType.ACCEPT:
@@ -1291,7 +1312,9 @@ class PreviewPane(Adw.Bin):
                 if chosen is not None:
                     path = chosen.get_path()
                     if path:
-                        self._apply_folder_choice(Path(path))
+                        self._apply_folder_choice(
+                            Path(path), include_common=include_common
+                        )
         finally:
             if self._file_chooser is chooser:
                 self._file_chooser = None
@@ -1340,6 +1363,15 @@ class PreviewPane(Adw.Bin):
                 )
             else:
                 self._scope_button.set_tooltip_text("扫描范围：常见目录 + 所选文件夹")
+        elif scope.kind is ScanScopeKind.FOLDER_ONLY:
+            self._scope_button.set_label("扫描范围：仅所选文件夹")
+            extra = scope.extra_rel_path
+            if extra:
+                self._scope_button.set_tooltip_text(
+                    f"只扫描所选文件夹（不扫描常见目录）\n所选文件夹：{_display_text(extra)}"
+                )
+            else:
+                self._scope_button.set_tooltip_text("只扫描所选文件夹（不扫描常见目录）")
         else:
             self._scope_button.set_label("扫描范围：常见目录")
             self._scope_button.set_tooltip_text("扫描常见目录（DCIM、Pictures 等）")
@@ -1982,7 +2014,10 @@ class PreviewPane(Adw.Bin):
                 "当前扫描范围内没有照片或视频。可以扫描整个分区，或选择一个文件夹。",
                 [
                     ("扫描整个分区", self._set_scope_whole),
-                    ("选择文件夹…", self._choose_folder),
+                    (
+                        "扫描指定文件夹",
+                        lambda: self._choose_folder(include_common=False),
+                    ),
                 ],
             )
             return

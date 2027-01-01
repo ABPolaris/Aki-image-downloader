@@ -338,6 +338,60 @@ def test_common_plus_scans_common_and_extra_without_duplicates(
         assert _rels(result) == {"Pictures/p.jpg", "Pictures/Sub/s.jpg"}, bad_extra
 
 
+def test_folder_only_scope_excludes_common_directories(tmp_path: Path) -> None:
+    root = tmp_path / "card"
+    root.mkdir()
+    _write(root, "Pictures/p.jpg", b"p")
+    _write(root, "Pictures/Sub/s.jpg", b"s")
+    _write(root, "Pictures/notes.txt", b"n")
+    _write(root, "Travel/2024/t.jpg", b"t")
+    _write(root, "Travel/2024/notes2.txt", b"n")
+    _write(root, "Other/o.jpg", b"o")
+
+    media = [
+        root / "Pictures/p.jpg",
+        root / "Pictures/Sub/s.jpg",
+        root / "Travel/2024/t.jpg",
+        root / "Other/o.jpg",
+    ]
+    reader = FakeReader(photo={path: _exif("2024:12:28 00:01:06") for path in media})
+    source = _source(root)
+    scanner = Scanner(source, _mem_mode(source), reader=reader)
+
+    # 仅扫描所选文件夹：不包含常见目录里的文件。
+    only_extra = scanner.scan(
+        ScanScope(kind=ScanScopeKind.FOLDER_ONLY, extra_rel_path="Travel/2024")
+    )
+    assert _rels(only_extra) == {"Travel/2024/t.jpg"}
+    assert only_extra.non_media_count == 1
+
+    # 所选文件夹本身在常见目录里：也只扫描它，不额外加入其他常见目录。
+    only_pictures = scanner.scan(
+        ScanScope(kind=ScanScopeKind.FOLDER_ONLY, extra_rel_path="Pictures")
+    )
+    assert _rels(only_pictures) == {"Pictures/p.jpg", "Pictures/Sub/s.jpg"}
+    assert only_pictures.non_media_count == 1
+
+    # 选根目录等于扫描整个分区。
+    root_scope = scanner.scan(
+        ScanScope(kind=ScanScopeKind.FOLDER_ONLY, extra_rel_path=".")
+    )
+    assert _rels(root_scope) == {
+        "Pictures/p.jpg",
+        "Pictures/Sub/s.jpg",
+        "Travel/2024/t.jpg",
+        "Other/o.jpg",
+    }
+    assert root_scope.non_media_count == 2
+
+    # 不合法、隐藏、被跳过的目录和符号链接都不扫描，也不会退回常见目录。
+    for bad_extra in ("..", "../outside", "/etc", "missing", ".secret", "node_modules", "linkdir"):
+        result = scanner.scan(
+            ScanScope(kind=ScanScopeKind.FOLDER_ONLY, extra_rel_path=bad_extra)
+        )
+        assert _rels(result) == set(), bad_extra
+
+
 def test_system_dirs_only_skipped_for_root_partition(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -794,6 +848,11 @@ def test_scope_store_remembers_extra_path() -> None:
     assert store.get(card, [card]) == scope
     reinserted = _source(Path("/media/a2"), block_device="/dev/sdc1")
     assert store.get(reinserted, [reinserted]) == scope
+
+    only_scope = _scope(ScanScopeKind.FOLDER_ONLY, "Travel/2024")
+    store.set(card, [card], only_scope)
+    assert store.get(card, [card]) == only_scope
+    assert store.get(reinserted, [reinserted]) == only_scope
 
 
 def test_scope_store_isolates_same_identity_cards() -> None:

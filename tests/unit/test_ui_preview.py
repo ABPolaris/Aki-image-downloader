@@ -904,6 +904,8 @@ def test_scope_switching_folder_validation_and_memory(env, open_pane, tmp_path):
     source = make_source(root)
 
     # 常见目录：只有 Pictures；Travel 不在常见目录清单里。
+    assert pane._scope_extra_button.get_label() == "额外扫描文件夹"
+    assert pane._scope_only_button.get_label() == "扫描指定文件夹"
     pane.set_source(source, [source])
     wait_for_scan(pane)
     assert [file.name for file in pane._filtered] == ["p.jpg"]
@@ -952,6 +954,23 @@ def test_scope_switching_folder_validation_and_memory(env, open_pane, tmp_path):
     assert pane._scope_for_folder(root) == ScanScope(kind=ScanScopeKind.WHOLE)
     assert pane._scope_for_folder(outside) is None
 
+    # 扫描指定文件夹：排除常见目录，只扫描所选文件夹。
+    assert pane._scope_for_folder(
+        root / "Travel" / "2024", include_common=False
+    ) == ScanScope(kind=ScanScopeKind.FOLDER_ONLY, extra_rel_path="Travel/2024")
+    assert pane._scope_for_folder(root, include_common=False) == ScanScope(
+        kind=ScanScopeKind.WHOLE
+    )
+    assert pane._scope_for_folder(outside, include_common=False) is None
+    assert pane._apply_folder_choice(root / "Travel", include_common=False) is True
+    wait_for_scan(pane)
+    assert [file.name for file in pane._filtered] == ["t1.jpg", "t2.jpg"]
+    assert pane.scope == ScanScope(
+        kind=ScanScopeKind.FOLDER_ONLY, extra_rel_path="Travel"
+    )
+    assert pane._scope_button.get_label() == "扫描范围：仅所选文件夹"
+    assert env.ctx.scopes.get(source, [source]) == pane.scope
+
     # 恢复为常见目录。
     pane._scope_common_button.emit("clicked")
     wait_for_scan(pane)
@@ -960,18 +979,29 @@ def test_scope_switching_folder_validation_and_memory(env, open_pane, tmp_path):
     assert pane._scope_button.get_label() == "扫描范围：常见目录"
 
 
-def test_not_found_prompt_buttons(env, open_pane, tmp_path):
+def test_not_found_prompt_buttons(env, open_pane, tmp_path, monkeypatch):
     root = tmp_path / "card"
     write_file(root, "Backup/2024/photo.jpg")
     pane, _window = open_pane(env.ctx)
+    choose_calls: list[bool] = []
+
+    def fake_choose_folder(*, include_common: bool = True) -> None:
+        choose_calls.append(include_common)
+
+    monkeypatch.setattr(pane, "_choose_folder", fake_choose_folder)
     source = make_source(root)
     pane.set_source(source, [source])
     wait_for_scan(pane)
     assert pane._filtered == []
     assert pane._message_title.get_label() == "没有找到媒体文件"
     labels = [button.get_label() for button in pane._message_buttons]
-    assert labels == ["扫描整个分区", "选择文件夹…"]
+    assert labels == ["扫描整个分区", "扫描指定文件夹"]
     assert pane._content_stack.get_visible_child_name() == "message"
+
+    # 空状态里的选文件夹按钮只扫描所选文件夹，不附带常见目录。
+    pane._message_buttons[1].emit("clicked")
+    process_events(20)
+    assert choose_calls == [False]
 
     pane._message_buttons[0].emit("clicked")
     wait_for_scan(pane)

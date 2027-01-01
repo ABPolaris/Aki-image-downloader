@@ -172,7 +172,7 @@ class _Finder:
             self._traverse(self._mount, "", include_all=False)
         if scope.kind == ScanScopeKind.WHOLE:
             self._traverse(self._mount, "", include_all=True)
-        elif scope.kind == ScanScopeKind.COMMON_PLUS:
+        elif scope.kind in (ScanScopeKind.COMMON_PLUS, ScanScopeKind.FOLDER_ONLY):
             extra = self._resolve_extra(scope.extra_rel_path)
             if extra is not None:
                 self._traverse(extra[0], extra[1], include_all=True)
