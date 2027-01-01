@@ -21,13 +21,14 @@ jobs:
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - name: 检出仓库
-        uses: actions/checkout@v4
+        # v6.0.3 起支持 SHA-256 对象格式的仓库（本仓库即 SHA-256）。
+        uses: actions/checkout@v7
         with:
           # 手动触发时也按指定标签的源码构建，而不是默认分支。
           ref: ${{ inputs.tag || github.ref }}
 
       - name: 安装 Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
