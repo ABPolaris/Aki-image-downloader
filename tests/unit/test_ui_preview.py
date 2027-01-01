@@ -440,6 +440,105 @@ def test_time_source_labels(env, open_pane, tmp_path):
     assert weak is False
 
 
+def test_group_headers_collapse_and_expand(env, open_pane, tmp_path):
+    root = tmp_path / "card"
+    for rel, size in [
+        ("DCIM/a.jpg", 1000),
+        ("DCIM/b.jpg", 2000),
+        ("DCIM/c.jpg", 3000),
+        ("DCIM/d.jpg", 4000),
+    ]:
+        write_file(root, rel, size=size)
+    install_times(
+        env,
+        root,
+        photo={
+            "DCIM/a.jpg": "2025:06:01 10:00:00",
+            "DCIM/b.jpg": "2025:06:01 12:00:00",
+            "DCIM/c.jpg": "2025:06:02 09:00:00",
+            "DCIM/d.jpg": "2025:06:02 11:00:00",
+        },
+    )
+    pane, _window = open_pane(env.ctx)
+    source = make_source(root)
+    pane.set_source(source, [source])
+    wait_for_scan(pane)
+    wait_for_bound_rows(
+        pane, ["DCIM/a.jpg", "DCIM/b.jpg", "DCIM/c.jpg", "DCIM/d.jpg"]
+    )
+
+    first_key = date(2025, 6, 1)
+    status_before = pane._status_label.get_label()
+
+    def file_paths() -> list[str]:
+        return [
+            item.file.rel_path
+            for item in store_items(pane)
+            if hasattr(item, "file")
+        ]
+
+    # 默认展开：所有组的文件行都在列表里，组头按钮提示"收起"。
+    assert file_paths() == [
+        "DCIM/a.jpg",
+        "DCIM/b.jpg",
+        "DCIM/c.jpg",
+        "DCIM/d.jpg",
+    ]
+    first = pane._bound_headers[first_key]
+    assert first.item.collapsed is False
+    assert first.toggle_button.get_tooltip_text().startswith("收起")
+
+    # 点击组头收起：该组的文件行从列表隐藏，其他组和筛选结果都不受影响。
+    first.toggle_button.emit("clicked")
+    process_events(30)
+    pump_until(
+        lambda: first_key in pane._bound_headers,
+        timeout=3.0,
+        message="收起后组头没有重新绑定",
+    )
+    collapsed_header = header_by_key(pane, first_key)
+    assert collapsed_header.collapsed is True
+    assert file_paths() == ["DCIM/c.jpg", "DCIM/d.jpg"]
+    assert [file.rel_path for file in pane._filtered] == [
+        "DCIM/a.jpg",
+        "DCIM/b.jpg",
+        "DCIM/c.jpg",
+        "DCIM/d.jpg",
+    ]
+    assert pane._status_label.get_label() == status_before
+    assert pane.import_scope().total_files == 4
+    bound = pane._bound_headers[first_key]
+    assert bound.toggle_button.get_tooltip_text().startswith("展开")
+
+    # 收起只影响显示：组勾选框仍能选中该组全部文件。
+    bound.check.set_active(True)
+    process_events(20)
+    assert pane._selected == {"DCIM/a.jpg", "DCIM/b.jpg"}
+
+    # 列表重建（例如刷新设置）后仍保持收起状态。
+    pane.refresh_settings()
+    process_events(30)
+    assert header_by_key(pane, first_key).collapsed is True
+    assert file_paths() == ["DCIM/c.jpg", "DCIM/d.jpg"]
+
+    # 再点击展开：文件行恢复，组被收起前的选择也保留。
+    pump_until(
+        lambda: first_key in pane._bound_headers,
+        timeout=3.0,
+        message="刷新后组头没有绑定",
+    )
+    pane._bound_headers[first_key].toggle_button.emit("clicked")
+    wait_for_bound_rows(pane, ["DCIM/a.jpg", "DCIM/b.jpg"])
+    assert header_by_key(pane, first_key).collapsed is False
+    assert file_paths() == [
+        "DCIM/a.jpg",
+        "DCIM/b.jpg",
+        "DCIM/c.jpg",
+        "DCIM/d.jpg",
+    ]
+    assert pane._selected == {"DCIM/a.jpg", "DCIM/b.jpg"}
+
+
 def test_filter_sort_group_and_date_controls(env, open_pane, tmp_path):
     root = tmp_path / "card"
     for rel, text, size in [

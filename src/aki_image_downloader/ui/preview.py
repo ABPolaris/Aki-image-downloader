@@ -183,7 +183,14 @@ class _FileRowItem(_RowItem):
 
 
 class _GroupRowItem(_RowItem):
-    def __init__(self, key: date | None, title: str, files: Sequence[MediaFile]) -> None:
+    def __init__(
+        self,
+        key: date | None,
+        title: str,
+        files: Sequence[MediaFile],
+        *,
+        collapsed: bool = False,
+    ) -> None:
         super().__init__()
         self.key = key
         self.title = title
@@ -191,6 +198,7 @@ class _GroupRowItem(_RowItem):
         self.rel_paths = tuple(file.rel_path for file in self.files)
         self.total_count = len(self.files)
         self.total_size = sum(file.size for file in self.files)
+        self.collapsed = collapsed
 
 
 @dataclass(slots=True)
@@ -221,6 +229,8 @@ class _HeaderWidgets:
     item: _GroupRowItem
     root: Gtk.Box
     check: Gtk.CheckButton
+    toggle_button: Gtk.Button
+    arrow: Gtk.Image
     title_label: Gtk.Label
     count_label: Gtk.Label
 
@@ -257,6 +267,7 @@ class PreviewPane(Adw.Bin):
         self._sort_by = _SORT_TIME
         self._group = True
         self._locked = False
+        self._collapsed_groups: set[date | None] = set()
 
         self._filtered: list[MediaFile] = []
         self._filtered_set: set[str] = set()
@@ -1429,6 +1440,18 @@ class PreviewPane(Adw.Bin):
             self._selected.update(paths)
         self._selection_changed()
 
+    def _on_group_toggle_clicked(
+        self, _button: Gtk.Button, item: _GroupRowItem
+    ) -> None:
+        """点击组头收起或展开该组；收起只隐藏文件行，不改变筛选和选择。"""
+        if self._locked:
+            return
+        if item.key in self._collapsed_groups:
+            self._collapsed_groups.discard(item.key)
+        else:
+            self._collapsed_groups.add(item.key)
+        self._rebuild()
+
     def _selection_changed(self) -> None:
         self._sync_file_selection_visuals()
         self._refresh_header_checks()
@@ -1541,11 +1564,18 @@ class PreviewPane(Adw.Bin):
             keys = sorted(groups, key=lambda key: (key is None, key or date.min))
             for key in keys:
                 group_files = groups[key]
+                collapsed = key in self._collapsed_groups
                 items.append(
-                    _GroupRowItem(key, self._group_title(key, group_files), group_files)
+                    _GroupRowItem(
+                        key,
+                        self._group_title(key, group_files),
+                        group_files,
+                        collapsed=collapsed,
+                    )
                 )
-                for file in group_files:
-                    items.append(_FileRowItem(file, self._captures[file.rel_path]))
+                if not collapsed:
+                    for file in group_files:
+                        items.append(_FileRowItem(file, self._captures[file.rel_path]))
         else:
             for file in ordered:
                 items.append(_FileRowItem(file, self._captures[file.rel_path]))
@@ -1586,6 +1616,7 @@ class PreviewPane(Adw.Bin):
         self._result = None
         self._captures = {}
         self._files_by_rel = {}
+        self._collapsed_groups.clear()
         self._filtered = []
         self._filtered_set = set()
         self._filtered_stats = _FilteredStats()
@@ -1618,6 +1649,9 @@ class PreviewPane(Adw.Bin):
             list_item.set_child(root)
             self._bound_headers[item.key] = widgets
             widgets.check.set_sensitive(not self._locked and self._source is not None)
+            widgets.toggle_button.set_sensitive(
+                not self._locked and self._source is not None
+            )
             return
         if isinstance(item, _FileRowItem):
             widgets = self._build_file_widgets(item)
@@ -1740,13 +1774,35 @@ class PreviewPane(Adw.Bin):
         count_label.add_css_class("dim-label")
         count_label.set_hexpand(True)
 
+        arrow = Gtk.Image.new_from_icon_name(
+            "pan-end-symbolic" if item.collapsed else "pan-down-symbolic"
+        )
+        arrow.set_pixel_size(16)
+        arrow.set_valign(Gtk.Align.CENTER)
+
+        toggle_button = Gtk.Button()
+        toggle_button.add_css_class("flat")
+        toggle_button.set_hexpand(True)
+        toggle_button.set_halign(Gtk.Align.FILL)
+        toggle_button.set_tooltip_text(
+            f"{'展开' if item.collapsed else '收起'} {_display_text(item.title)}"
+        )
+        toggle_content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        toggle_content.set_hexpand(True)
+        toggle_content.append(arrow)
+        toggle_content.append(title_label)
+        toggle_content.append(count_label)
+        toggle_button.set_child(toggle_content)
+        toggle_button.connect("clicked", self._on_group_toggle_clicked, item)
+
         root.append(check)
-        root.append(title_label)
-        root.append(count_label)
+        root.append(toggle_button)
         return _HeaderWidgets(
             item=item,
             root=root,
             check=check,
+            toggle_button=toggle_button,
+            arrow=arrow,
             title_label=title_label,
             count_label=count_label,
         )
@@ -1971,6 +2027,7 @@ class PreviewPane(Adw.Bin):
         self._scope_button.set_sensitive(base)
         for widgets in self._bound_headers.values():
             widgets.check.set_sensitive(base)
+            widgets.toggle_button.set_sensitive(base)
         for button in self._message_buttons:
             button.set_sensitive(base)
         can_cancel = self._pending_scan or (
