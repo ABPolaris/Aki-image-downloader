@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aki-image-downloader"
-version = "0.1.0"
+version = "0.1.1"
 description = "把读卡器、U 盘、移动硬盘里的照片和视频按拍摄日期导入本地目录"
 readme = "README.md"
 requires-python = ">=3.12"
